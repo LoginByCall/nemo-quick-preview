@@ -125,3 +125,7 @@ nemo
 ```bash
 rm -rf ~/.config/nemo-quick-preview
 ```
+
+## Лицензия
+
+Проект распространяется по лицензии MIT. Полный текст находится в файле [LICENSE](LICENSE).
