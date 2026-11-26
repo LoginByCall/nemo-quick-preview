@@ -1,0 +1,1000 @@
+#!/usr/bin/python3
+"""D-Bus quick previewer for common file formats in Nemo."""
+
+import json
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gst", "1.0")
+gi.require_version("GstPbutils", "1.0")
+gi.require_version("GtkSource", "4")
+from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gst, GstPbutils, Gtk, GtkSource
+
+from nemo_quick_preview_formats import (
+    MAX_TEXT_BYTES,
+    open_document_renderer,
+    convert_to_pdf,
+    format_kind,
+    list_archive,
+    read_text,
+)
+
+Gdk.set_allowed_backends("x11,wayland")
+
+CONFIG_PATH = Path(GLib.get_user_config_dir()) / "nemo-quick-preview" / "geometry.json"
+BUS_NAME = "org.nemo.Preview"
+BUS_PATH = "/org/nemo/Preview"
+NAVIGATION_NAME = "org.nemo.Preview.Navigation"
+NAVIGATION_PATH = "/org/nemo/Preview/Navigation"
+BUS_XML = """
+<node>
+  <interface name="org.nemo.Preview">
+    <method name="ShowFile">
+      <arg type="s" direction="in" name="uri" />
+      <arg type="i" direction="in" name="xid" />
+      <arg type="b" direction="in" name="closeIfAlreadyShown" />
+    </method>
+    <method name="Close" />
+  </interface>
+</node>
+"""
+
+
+class PreviewWindow(Gtk.Window):
+    def __init__(self, navigate_callback=None):
+        super().__init__(title="Nemo Preview")
+        self.navigate_callback = navigate_callback
+        self.current_uri = None
+        self.preview_generation = 0
+        self.playbin = None
+        self.bus_watch_id = None
+        self.audio_scale = None
+        self.audio_play_button = None
+        self.audio_time_label = None
+        self.audio_position_timeout_id = 0
+        self.audio_duration = Gst.CLOCK_TIME_NONE
+        self.audio_ended = False
+        self.image_pixbuf = None
+        self.pdf_path = None
+        self.pdf_page_count = 0
+        self.pdf_page_index = 0
+        self.pdf_temp_dir = None
+        self.pdf_drawing_area = None
+        self.pdf_preloading = False
+        self.pdf_render_lock = threading.Lock()
+        self.file_title = "Nemo Preview"
+        self.title_timeout_id = 0
+        self.focus_source_id = 0
+        self.control_key_pressed = False
+        self.remember_geometry = False
+        self.saved_geometry = None
+        self.load_geometry()
+
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.set_resizable(True)
+        self.set_size_request(240, 160)
+        self.set_default_size(800, 600)
+
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(self.content)
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("key-release-event", self.on_key_release)
+        self.connect("focus-out-event", self.on_focus_out)
+        self.connect("delete-event", self.on_delete)
+        self.connect("map-event", self.on_map_event)
+        self.connect("window-state-event", self.on_window_state_event)
+
+        style = Gtk.CssProvider()
+        style.load_from_data(
+            b"window { background: #111; }"
+            b" .preview-label { color: #eee; }"
+            b" .preview-message { color: #eee; padding: 24px; }"
+            b" .preview-status { color: #eee; padding: 6px 12px; }"
+        )
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def local_path(self, file):
+        path = file.get_path()
+        if path is None:
+            raise RuntimeError("Этот тип предпросмотра доступен только для локальных файлов")
+        return path
+
+    def monitor_size(self):
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if monitor is None:
+            return 1280, 720
+        geometry = monitor.get_geometry()
+        return geometry.width, geometry.height
+
+    def load_geometry(self):
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            geometry = tuple(int(data[key]) for key in ("x", "y", "width", "height"))
+            if geometry[2] < 240 or geometry[3] < 160:
+                raise ValueError("Некорректный размер окна")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            print(f"Не удалось загрузить геометрию: {error}", file=sys.stderr)
+            return
+        self.saved_geometry = geometry
+        self.remember_geometry = True
+
+    def save_geometry(self):
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        x, y, width, height = self.saved_geometry
+        temporary = CONFIG_PATH.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps({"x": x, "y": y, "width": width, "height": height}),
+            encoding="utf-8",
+        )
+        temporary.replace(CONFIG_PATH)
+
+    def update_title(self):
+        title = self.file_title
+        if self.pdf_path is not None and self.pdf_page_count:
+            title += f" — {self.pdf_page_index + 1}/{self.pdf_page_count}"
+            if self.pdf_preloading:
+                title += " — фоновая загрузка…"
+        self.set_title(title)
+
+    def restore_title(self):
+        self.title_timeout_id = 0
+        self.update_title()
+        return False
+
+    def show_status(self, text):
+        if self.title_timeout_id:
+            GLib.Source.remove(self.title_timeout_id)
+        self.set_title(text)
+        self.title_timeout_id = GLib.timeout_add(1500, self.restore_title)
+
+    def toggle_geometry(self):
+        if self.remember_geometry:
+            self.remember_geometry = False
+            self.saved_geometry = None
+            try:
+                CONFIG_PATH.unlink(missing_ok=True)
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка: {error}")
+                return
+            self.show_status("Nemo Preview — запоминание геометрии отключено")
+            return
+
+        x, y = self.get_position()
+        width, height = self.get_size()
+        self.saved_geometry = (x, y, width, height)
+        try:
+            self.save_geometry()
+        except OSError as error:
+            self.saved_geometry = None
+            self.show_status(f"Nemo Preview — ошибка: {error}")
+            return
+        self.remember_geometry = True
+        self.show_status("Nemo Preview — геометрия запомнена")
+
+    def present_preview(self, default_width, default_height):
+        self.set_default_size(default_width, default_height)
+        self.show_all()
+        if self.remember_geometry and self.saved_geometry is not None:
+            x, y, width, height = self.saved_geometry
+            self.resize(width, height)
+            self.move(x, y)
+        else:
+            self.resize(default_width, default_height)
+        self.deiconify()
+        self.present()
+        self.schedule_focus()
+
+    def schedule_focus(self):
+        if not self.focus_source_id:
+            self.focus_source_id = GLib.idle_add(self.focus_preview)
+
+    def focus_preview(self):
+        self.focus_source_id = 0
+        if not self.get_visible():
+            return False
+        gdk_window = self.get_window()
+        if gdk_window is not None and gdk_window.is_viewable():
+            if isinstance(gdk_window, GdkX11.X11Window):
+                gdk_window.set_events(
+                    gdk_window.get_events() | Gdk.EventMask.PROPERTY_CHANGE_MASK
+                )
+                timestamp = GdkX11.x11_get_server_time(gdk_window)
+            else:
+                timestamp = Gtk.get_current_event_time()
+            gdk_window.raise_()
+            gdk_window.focus(timestamp)
+        return False
+
+    def on_map_event(self, widget, event):
+        self.schedule_focus()
+        return False
+
+    def on_window_state_event(self, widget, event):
+        iconic = Gdk.WindowState.ICONIFIED
+        if event.changed_mask & iconic and not event.new_window_state & iconic:
+            self.schedule_focus()
+        return False
+
+    def stop_playback(self):
+        if self.playbin is not None:
+            self.playbin.set_state(Gst.State.NULL)
+            self.playbin = None
+        if self.bus_watch_id is not None:
+            GLib.Source.remove(self.bus_watch_id)
+            self.bus_watch_id = None
+        if self.audio_position_timeout_id:
+            GLib.Source.remove(self.audio_position_timeout_id)
+            self.audio_position_timeout_id = 0
+        self.audio_scale = None
+        self.audio_play_button = None
+        self.audio_time_label = None
+        self.audio_duration = Gst.CLOCK_TIME_NONE
+        self.audio_ended = False
+
+    def clear_pdf(self):
+        self.pdf_path = None
+        self.pdf_page_count = 0
+        self.pdf_page_index = 0
+        self.pdf_drawing_area = None
+        self.pdf_preloading = False
+        if self.pdf_temp_dir is not None:
+            self.pdf_temp_dir.cleanup()
+            self.pdf_temp_dir = None
+
+    def replace_content(self, widget):
+        self.stop_playback()
+        self.clear_pdf()
+        self.image_pixbuf = None
+        for child in self.content.get_children():
+            self.content.remove(child)
+        self.content.pack_start(widget, True, True, 0)
+
+    def show_message(self, text):
+        label = Gtk.Label(label=text, wrap=True, justify=Gtk.Justification.CENTER)
+        label.get_style_context().add_class("preview-message")
+        self.replace_content(label)
+        self.update_title()
+        self.present_preview(480, 180)
+
+    def draw_image(self, widget, cairo_context):
+        if self.image_pixbuf is None:
+            return False
+        allocation = widget.get_allocation()
+        width = self.image_pixbuf.get_width()
+        height = self.image_pixbuf.get_height()
+        scale = min(allocation.width / width, allocation.height / height)
+        if scale <= 0:
+            return False
+        cairo_context.translate(
+            (allocation.width - width * scale) / 2,
+            (allocation.height - height * scale) / 2,
+        )
+        cairo_context.scale(scale, scale)
+        Gdk.cairo_set_source_pixbuf(cairo_context, self.image_pixbuf, 0, 0)
+        cairo_context.paint()
+        return False
+
+    def show_image(self, file, uri):
+        stream = file.read(None)
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+        finally:
+            stream.close(None)
+
+        image = Gtk.DrawingArea()
+        image.set_size_request(1, 1)
+        self.replace_content(image)
+        self.image_pixbuf = pixbuf
+        image.connect("draw", self.draw_image)
+
+        screen_width, screen_height = self.monitor_size()
+        scale = min(
+            int(screen_width * 0.8) / pixbuf.get_width(),
+            int(screen_height * 0.8) / pixbuf.get_height(),
+            1.0,
+        )
+        self.present_preview(
+            max(240, int(pixbuf.get_width() * scale)),
+            max(160, int(pixbuf.get_height() * scale)),
+        )
+
+    def show_text(self, file, mime_type):
+        path = self.local_path(file)
+        data = read_text(path)
+        buffer = GtkSource.Buffer()
+        buffer.set_text(data.text)
+        language = GtkSource.LanguageManager.get_default().guess_language(
+            file.get_basename(), mime_type
+        )
+        if language is not None:
+            buffer.set_language(language)
+            buffer.set_highlight_syntax(True)
+        scheme = GtkSource.StyleSchemeManager.get_default().get_scheme("oblivion")
+        if scheme is not None:
+            buffer.set_style_scheme(scheme)
+
+        view = GtkSource.View.new_with_buffer(buffer)
+        view.set_editable(False)
+        view.set_monospace(True)
+        view.set_can_focus(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.add(view)
+
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        container.pack_start(scrolled, True, True, 0)
+        if data.truncated:
+            status = Gtk.Label(
+                label=f"Показан только первый 1 МиБ ({MAX_TEXT_BYTES} байт); остаток файла не загружен",
+                xalign=0,
+            )
+            status.get_style_context().add_class("preview-status")
+            container.pack_start(status, False, False, 0)
+        self.replace_content(container)
+        self.update_title()
+        self.present_preview(900, 700)
+
+    @staticmethod
+    def format_size(size):
+        if size is None:
+            return ""
+        value = float(size)
+        for unit in ("Б", "КиБ", "МиБ", "ГиБ", "ТиБ"):
+            if value < 1024 or unit == "ТиБ":
+                return f"{int(value)} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+            value /= 1024
+        return ""
+
+    def show_archive(self, file):
+        entries = list_archive(self.local_path(file))
+        model = Gtk.ListStore(str, str, str)
+        for entry in entries:
+            size = "Папка" if entry.is_directory else self.format_size(entry.size)
+            model.append((entry.name, size, entry.modified))
+
+        tree = Gtk.TreeView(model=model)
+        tree.set_can_focus(False)
+        for title, column, expand in (("Имя", 0, True), ("Размер", 1, False), ("Изменён", 2, False)):
+            renderer = Gtk.CellRendererText()
+            column_widget = Gtk.TreeViewColumn(title, renderer, text=column)
+            column_widget.set_resizable(True)
+            column_widget.set_expand(expand)
+            if column == 1:
+                renderer.set_property("xalign", 1.0)
+            tree.append_column(column_widget)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.add(tree)
+
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        container.pack_start(scrolled, True, True, 0)
+        status = Gtk.Label(
+            label=f"Элементов: {len(entries)}. Архив не распаковывается.", xalign=0
+        )
+        status.get_style_context().add_class("preview-status")
+        container.pack_start(status, False, False, 0)
+        self.replace_content(container)
+        self.update_title()
+        self.present_preview(850, 600)
+
+    def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None, fast=False):
+        suffix = "-fast" if fast else ""
+        output = temp_dir / f"page-{page_index + 1}{suffix}.png"
+        with self.pdf_render_lock:
+            if output.exists():
+                return output
+            owns_renderer = renderer is None
+            if owns_renderer:
+                renderer = open_document_renderer(path)
+            try:
+                renderer.render_page(page_index, output, 900 if fast else 2000)
+            finally:
+                if owns_renderer:
+                    renderer.close()
+        return output
+
+    def render_pdf_page(self, path, temp_dir, page_index):
+        output = self.render_pdf_page_file(path, temp_dir, page_index)
+        return GdkPixbuf.Pixbuf.new_from_file(str(output))
+
+    def change_pdf_page(self, direction):
+        if self.pdf_path is None:
+            return
+        page_index = max(0, min(self.pdf_page_count - 1, self.pdf_page_index + direction))
+        if page_index == self.pdf_page_index:
+            return
+        try:
+            pixbuf = self.render_pdf_page(self.pdf_path, Path(self.pdf_temp_dir.name), page_index)
+        except Exception as error:
+            self.show_message(f"Не удалось открыть страницу PDF:\n{error}")
+            return
+        self.pdf_page_index = page_index
+        self.image_pixbuf = pixbuf
+        self.update_title()
+        self.pdf_drawing_area.queue_draw()
+
+    def show_pdf_path(self, path, temp_dir):
+        generation = self.preview_generation
+        self.show_message("Загрузка PDF…")
+        try:
+            threading.Thread(
+                target=self.load_pdf_worker,
+                args=(path, temp_dir, generation),
+                daemon=True,
+            ).start()
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    def load_pdf_worker(self, path, temp_dir, generation):
+        try:
+            with open_document_renderer(path) as renderer:
+                page_count = renderer.page_count
+                image_path = self.render_pdf_page_file(
+                    path, Path(temp_dir.name), 0, renderer=renderer, fast=True
+                )
+        except Exception as error:
+            GLib.idle_add(self.finish_pdf_error, temp_dir, generation, str(error))
+        else:
+            GLib.idle_add(
+                self.finish_pdf_load, path, temp_dir, generation, page_count, image_path
+            )
+
+    def finish_pdf_load(self, path, temp_dir, generation, page_count, image_path):
+        if self.preview_is_stale(generation):
+            temp_dir.cleanup()
+            return False
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
+            self.display_pdf(path, temp_dir, page_count, pixbuf)
+        except Exception as error:
+            temp_dir.cleanup()
+            self.show_message(f"Не удалось открыть PDF:\n{error}")
+        return False
+
+    def finish_pdf_error(self, temp_dir, generation, message):
+        temp_dir.cleanup()
+        if not self.preview_is_stale(generation):
+            self.show_message(f"Не удалось открыть PDF:\n{message}")
+        return False
+
+    def display_pdf(self, path, temp_dir, page_count, pixbuf):
+        image = Gtk.DrawingArea()
+        image.set_size_request(1, 1)
+        self.replace_content(image)
+        self.pdf_path = path
+        self.pdf_page_count = page_count
+        self.pdf_page_index = 0
+        self.pdf_temp_dir = temp_dir
+        self.pdf_drawing_area = image
+        self.image_pixbuf = pixbuf
+        self.pdf_preloading = True
+        image.connect("draw", self.draw_image)
+        self.update_title()
+
+        screen_width, screen_height = self.monitor_size()
+        scale = min(
+            int(screen_width * 0.8) / pixbuf.get_width(),
+            int(screen_height * 0.8) / pixbuf.get_height(),
+            1.0,
+        )
+        self.present_preview(
+            max(240, int(pixbuf.get_width() * scale)),
+            max(160, int(pixbuf.get_height() * scale)),
+        )
+        self.start_pdf_preload()
+
+    def start_pdf_preload(self):
+        if not self.pdf_preloading:
+            return
+        try:
+            threading.Thread(
+                target=self.preload_pdf_pages,
+                args=(
+                    self.pdf_path,
+                    Path(self.pdf_temp_dir.name),
+                    self.pdf_page_count,
+                    self.preview_generation,
+                ),
+                daemon=True,
+            ).start()
+        except Exception as error:
+            self.pdf_preloading = False
+            self.update_title()
+            print(f"Не удалось запустить фоновую загрузку PDF: {error}", file=sys.stderr)
+
+    def preload_pdf_pages(self, path, temp_dir, page_count, generation):
+        error_message = None
+        try:
+            with open_document_renderer(path) as renderer:
+                for page_index in range(page_count):
+                    if self.preview_is_stale(generation):
+                        return
+                    image_path = self.render_pdf_page_file(
+                        path, temp_dir, page_index, renderer=renderer
+                    )
+                    GLib.idle_add(
+                        self.finish_preloaded_pdf_page, generation, page_index, image_path
+                    )
+        except Exception as error:
+            error_message = str(error)
+        GLib.idle_add(self.finish_pdf_preload, generation, error_message)
+
+    def finish_preloaded_pdf_page(self, generation, page_index, image_path):
+        if self.preview_is_stale(generation) or page_index != self.pdf_page_index:
+            return False
+        try:
+            self.image_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
+            if self.pdf_drawing_area is not None:
+                self.pdf_drawing_area.queue_draw()
+        except Exception as error:
+            print(f"Не удалось обновить страницу PDF: {error}", file=sys.stderr)
+        return False
+
+    def finish_pdf_preload(self, generation, error_message):
+        if self.preview_is_stale(generation):
+            return False
+        self.pdf_preloading = False
+        self.update_title()
+        if error_message:
+            print(f"Фоновая загрузка PDF остановлена: {error_message}", file=sys.stderr)
+        return False
+
+    def show_pdf(self, file):
+        path = self.local_path(file)
+        self.show_pdf_path(path, tempfile.TemporaryDirectory(prefix="nemo-quick-preview-"))
+
+    def show_converted_pdf(self, file):
+        path = self.local_path(file)
+        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-")
+        generation = self.preview_generation
+        self.show_message("Преобразование документа в PDF…")
+        try:
+            threading.Thread(
+                target=self.convert_document_worker,
+                args=(path, temp_dir, generation),
+                daemon=True,
+            ).start()
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    def convert_document_worker(self, path, temp_dir, generation):
+        try:
+            pdf_path = convert_to_pdf(path, temp_dir.name)
+        except Exception as error:
+            GLib.idle_add(self.finish_conversion_error, temp_dir, generation, str(error))
+        else:
+            GLib.idle_add(self.finish_converted_pdf, pdf_path, temp_dir, generation)
+
+    def preview_is_stale(self, generation):
+        return generation != self.preview_generation
+
+    def finish_converted_pdf(self, pdf_path, temp_dir, generation):
+        if self.preview_is_stale(generation):
+            temp_dir.cleanup()
+            return False
+        try:
+            self.show_pdf_path(pdf_path, temp_dir)
+        except Exception as error:
+            self.show_message(f"Не удалось открыть преобразованный PDF:\n{error}")
+        return False
+
+    def finish_conversion_error(self, temp_dir, generation, message):
+        temp_dir.cleanup()
+        if not self.preview_is_stale(generation):
+            self.show_message(f"Не удалось преобразовать документ:\n{message}")
+        return False
+
+    def on_bus_message(self, bus, message):
+        if message.type == Gst.MessageType.ERROR:
+            error, _ = message.parse_error()
+            GLib.idle_add(self.show_message, f"Не удалось воспроизвести медиафайл:\n{error.message}")
+            return False
+        if message.type == Gst.MessageType.EOS and self.audio_play_button is not None:
+            self.audio_ended = True
+            self.audio_play_button.set_label("Слушать заново")
+        return True
+
+    @staticmethod
+    def format_playback_time(seconds):
+        seconds = max(0, int(seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}:{minutes:02}:{seconds:02}"
+        return f"{minutes}:{seconds:02}"
+
+    def update_audio_time(self, position_seconds=None):
+        if self.audio_time_label is None:
+            return
+        if position_seconds is None:
+            if self.audio_scale is None:
+                return
+            position_seconds = self.audio_scale.get_value()
+        duration_seconds = (
+            self.audio_duration / Gst.SECOND if self.audio_duration != Gst.CLOCK_TIME_NONE else 0
+        )
+        self.audio_time_label.set_text(
+            f"{self.format_playback_time(position_seconds)} / "
+            f"{self.format_playback_time(duration_seconds)}"
+        )
+
+    def update_audio_position(self):
+        if self.playbin is None or self.audio_scale is None:
+            self.audio_position_timeout_id = 0
+            return False
+        if self.audio_duration == Gst.CLOCK_TIME_NONE:
+            success, duration = self.playbin.query_duration(Gst.Format.TIME)
+            if success and duration > 0:
+                self.audio_duration = duration
+                self.audio_scale.set_range(0, duration / Gst.SECOND)
+                self.audio_scale.set_sensitive(True)
+        success, position = self.playbin.query_position(Gst.Format.TIME)
+        if success:
+            self.audio_scale.set_value(position / Gst.SECOND)
+            self.update_audio_time(position / Gst.SECOND)
+        return True
+
+    def seek_audio(self, scale, scroll_type, value):
+        if self.playbin is None:
+            return False
+        value = max(scale.get_adjustment().get_lower(), min(value, scale.get_adjustment().get_upper()))
+        self.playbin.seek_simple(
+            Gst.Format.TIME,
+            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            int(value * Gst.SECOND),
+        )
+        if self.audio_ended and self.audio_play_button is not None:
+            state = self.playbin.get_state(Gst.SECOND)[1]
+            self.audio_play_button.set_label(
+                "Пауза" if state == Gst.State.PLAYING else "Продолжить"
+            )
+        self.audio_ended = False
+        self.update_audio_time(value)
+        return False
+
+    def toggle_audio(self, button):
+        if self.playbin is None:
+            return
+        if self.audio_ended:
+            self.playbin.seek_simple(
+                Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
+            )
+            self.audio_ended = False
+            self.playbin.set_state(Gst.State.PLAYING)
+            button.set_label("Пауза")
+            return
+        _result, state, _pending = self.playbin.get_state(Gst.SECOND)
+        if state == Gst.State.PLAYING:
+            self.playbin.set_state(Gst.State.PAUSED)
+            button.set_label("Продолжить")
+        else:
+            self.playbin.set_state(Gst.State.PLAYING)
+            button.set_label("Пауза")
+
+    @staticmethod
+    def discover_audio(uri):
+        metadata = {}
+        cover = None
+        duration = Gst.CLOCK_TIME_NONE
+        try:
+            discoverer = GstPbutils.Discoverer.new(5 * Gst.SECOND)
+            info = discoverer.discover_uri(uri)
+        except Exception:
+            return metadata, cover, duration
+        duration = info.get_duration()
+        tags = info.get_tags()
+        if tags is None:
+            return metadata, cover, duration
+        for name, tag in (
+            ("Название", Gst.TAG_TITLE),
+            ("Исполнитель", Gst.TAG_ARTIST),
+            ("Альбом", Gst.TAG_ALBUM),
+        ):
+            success, value = tags.get_string_index(tag, 0)
+            if success and value:
+                metadata[name] = value
+        for index in range(16):
+            success, sample = tags.get_sample_index(Gst.TAG_IMAGE, index)
+            if not success:
+                break
+            try:
+                sample_buffer = sample.get_buffer()
+                data = sample_buffer.extract_dup(0, sample_buffer.get_size())
+                loader = GdkPixbuf.PixbufLoader()
+                loader.write(data)
+                loader.close()
+                cover = loader.get_pixbuf()
+                if cover is not None:
+                    break
+            except Exception:
+                continue
+        return metadata, cover, duration
+
+    def show_audio(self, uri):
+        metadata, cover, duration = self.discover_audio(uri)
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        container.set_border_width(12)
+        if cover is not None:
+            cover_area = Gtk.DrawingArea()
+            cover_area.set_size_request(240, 240)
+            cover_area.connect("draw", self.draw_image)
+            container.pack_start(cover_area, True, True, 0)
+        if metadata:
+            details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            for name, value in metadata.items():
+                label = Gtk.Label(label=f"{name}: {value}", xalign=0)
+                label.get_style_context().add_class("preview-label")
+                label.set_line_wrap(True)
+                details.pack_start(label, False, False, 0)
+            container.pack_start(details, False, False, 0)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        play_button = Gtk.Button(label="Пауза")
+        play_button.connect("clicked", self.toggle_audio)
+        controls.pack_start(play_button, False, False, 0)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        scale.connect("change-value", self.seek_audio)
+        controls.pack_start(scale, True, True, 0)
+        time_label = Gtk.Label(label="0:00 / 0:00")
+        time_label.get_style_context().add_class("preview-label")
+        controls.pack_start(time_label, False, False, 0)
+        container.pack_start(controls, False, False, 0)
+
+        playbin = Gst.ElementFactory.make("playbin", None)
+        if playbin is None:
+            raise RuntimeError("GStreamer: недоступен playbin")
+        playbin.set_property("uri", uri)
+        self.replace_content(container)
+        self.playbin = playbin
+        self.image_pixbuf = cover
+        self.audio_scale = scale
+        self.audio_play_button = play_button
+        self.audio_time_label = time_label
+        self.audio_duration = duration
+        if duration != Gst.CLOCK_TIME_NONE and duration > 0:
+            scale.set_range(0, duration / Gst.SECOND)
+            scale.set_sensitive(True)
+            self.update_audio_time(0)
+        else:
+            scale.set_sensitive(False)
+        bus = playbin.get_bus()
+        self.bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self.on_bus_message)
+        self.audio_position_timeout_id = GLib.timeout_add(250, self.update_audio_position)
+        self.present_preview(700, 560 if cover is not None else 240)
+        playbin.set_state(Gst.State.PLAYING)
+
+    def start_video(self, uri):
+        playbin = Gst.ElementFactory.make("playbin", None)
+        sink = Gst.ElementFactory.make("gtksink", None)
+        if playbin is None or sink is None:
+            raise RuntimeError("GStreamer: недоступны playbin или gtksink")
+
+        playbin.set_property("uri", uri)
+        playbin.set_property("video-sink", sink)
+        video = sink.get_property("widget")
+        self.replace_content(video)
+        self.playbin = playbin
+        bus = playbin.get_bus()
+        self.bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self.on_bus_message)
+
+        screen_width, screen_height = self.monitor_size()
+        self.present_preview(
+            min(960, int(screen_width * 0.8)),
+            min(640, int(screen_height * 0.8)),
+        )
+        playbin.set_state(Gst.State.PLAYING)
+
+    def show_file(self, uri, close_if_already_shown):
+        if close_if_already_shown and self.get_visible() and self.current_uri == uri:
+            self.close_preview()
+            return
+
+        self.current_uri = uri
+        self.preview_generation += 1
+        file = Gio.File.new_for_uri(uri)
+        self.file_title = file.get_basename() or "Nemo Preview"
+        self.set_title(self.file_title)
+
+        try:
+            info = file.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
+            mime_type = Gio.content_type_get_mime_type(info.get_content_type()) or ""
+            kind = format_kind(file.get_basename() or "", mime_type)
+            if kind in ("pdf", "ebook", "djvu"):
+                self.show_pdf(file)
+            elif kind == "image":
+                self.show_image(file, uri)
+            elif kind == "video":
+                self.start_video(uri)
+            elif kind == "audio":
+                self.show_audio(uri)
+            elif kind == "text":
+                self.show_text(file, mime_type)
+            elif kind == "office":
+                self.show_converted_pdf(file)
+            elif kind == "archive":
+                self.show_archive(file)
+            else:
+                self.show_message(f"Предпросмотр не поддерживается:\n{self.get_title()}\n{mime_type}")
+        except Exception as error:
+            self.show_message(f"Не удалось открыть предпросмотр:\n{error}")
+
+    def trash_current_file(self):
+        if not self.current_uri:
+            return
+        try:
+            Gio.File.new_for_uri(self.current_uri).trash(None)
+        except Exception as error:
+            self.show_message(f"Не удалось переместить файл в корзину:\n{error}")
+            return
+        self.close_preview()
+
+    def close_preview(self):
+        self.preview_generation += 1
+        if self.focus_source_id:
+            GLib.Source.remove(self.focus_source_id)
+            self.focus_source_id = 0
+        self.stop_playback()
+        self.clear_pdf()
+        self.image_pixbuf = None
+        self.current_uri = None
+        if self.title_timeout_id:
+            GLib.Source.remove(self.title_timeout_id)
+            self.title_timeout_id = 0
+            self.set_title(self.file_title)
+        self.hide()
+        for child in self.content.get_children():
+            self.content.remove(child)
+
+    def on_key_press(self, widget, event):
+        if event.hardware_keycode in (37, 105):
+            self.control_key_pressed = True
+        control_pressed = self.control_key_pressed or bool(
+            event.state & Gdk.ModifierType.CONTROL_MASK
+        )
+        shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        geometry_key = event.hardware_keycode == 46 or event.keyval in (
+            Gdk.KEY_l,
+            Gdk.KEY_L,
+            Gdk.KEY_Cyrillic_el,
+            Gdk.KEY_Cyrillic_EL,
+        )
+        if geometry_key and control_pressed and shift_pressed:
+            self.toggle_geometry()
+            return True
+        if (
+            shift_pressed
+            and self.pdf_path is not None
+            and event.keyval in (Gdk.KEY_Up, Gdk.KEY_Down)
+        ):
+            self.change_pdf_page(-1 if event.keyval == Gdk.KEY_Up else 1)
+            return True
+        if event.keyval in (
+            Gdk.KEY_Page_Up,
+            Gdk.KEY_Page_Down,
+            Gdk.KEY_KP_Page_Up,
+            Gdk.KEY_KP_Page_Down,
+        ):
+            self.change_pdf_page(-1 if event.keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up) else 1)
+            return True
+        if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self.trash_current_file()
+            return True
+        if event.keyval in (Gdk.KEY_Escape, Gdk.KEY_space):
+            self.close_preview()
+            return True
+        if event.keyval in (Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Left, Gdk.KEY_Right):
+            if self.navigate_callback is not None:
+                self.navigate_callback(event.keyval)
+            return True
+        return False
+
+    def on_key_release(self, widget, event):
+        if event.hardware_keycode in (37, 105):
+            self.control_key_pressed = False
+        return False
+
+    def on_focus_out(self, widget, event):
+        self.control_key_pressed = False
+        return False
+
+    def on_delete(self, widget, event):
+        self.close_preview()
+        return True
+
+
+class PreviewService:
+    def __init__(self):
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.window = PreviewWindow(self.navigate)
+        self.registration_id = None
+
+    def on_bus_acquired(self, connection, name):
+        node = Gio.DBusNodeInfo.new_for_xml(BUS_XML)
+        self.registration_id = connection.register_object(
+            BUS_PATH, node.interfaces[0], self.on_method_call, None, None
+        )
+
+    def call_navigation(self, method, parameters=None):
+        try:
+            self.connection.call_sync(
+                NAVIGATION_NAME,
+                NAVIGATION_PATH,
+                NAVIGATION_NAME,
+                method,
+                parameters,
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                1000,
+                None,
+            )
+        except Exception as error:
+            print(f"Навигация Nemo недоступна: {error}", file=sys.stderr)
+
+    def navigate(self, keyval):
+        self.call_navigation(
+            "Navigate", GLib.Variant("(is)", (keyval, self.window.current_uri or ""))
+        )
+
+    def on_method_call(self, connection, sender, path, interface, method, parameters, invocation):
+        try:
+            if method == "ShowFile":
+                uri, _xid, close_if_already_shown = parameters.unpack()
+                # The preview is top-level; Nemo's optional X11 parent ID is not required.
+                self.window.show_file(uri, close_if_already_shown)
+            elif method == "Close":
+                self.window.close_preview()
+            invocation.return_value(None)
+        except Exception as error:
+            invocation.return_error_literal(Gio.dbus_error_quark(), Gio.DBusError.FAILED, str(error))
+
+    def close(self):
+        self.window.close_preview()
+
+
+def main():
+    Gst.init(None)
+    service = PreviewService()
+    loop = GLib.MainLoop()
+    owner_id = Gio.bus_own_name(
+        Gio.BusType.SESSION,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.NONE,
+        service.on_bus_acquired,
+        None,
+        lambda connection, name: GLib.idle_add(loop.quit),
+    )
+
+    def stop():
+        service.close()
+        loop.quit()
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, stop)
+    loop.run()
+    Gio.bus_unown_name(owner_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

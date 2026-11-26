@@ -1,0 +1,481 @@
+"""Format detection, text reading, conversion, and archive listing helpers."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import zipfile
+import tarfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import pymupdf
+except ImportError:
+    pymupdf = None
+
+
+MAX_TEXT_BYTES = 1024 * 1024
+_CONVERSION_TIMEOUT = 120
+_ARCHIVE_TIMEOUT = 60
+
+
+@dataclass(frozen=True)
+class TextData:
+    text: str
+    truncated: bool
+
+
+@dataclass(frozen=True)
+class ArchiveEntry:
+    name: str
+    size: int | None
+    modified: str
+    is_directory: bool
+
+
+class DocumentRenderer:
+    def __init__(self, path: str):
+        if pymupdf is None:
+            raise RuntimeError(
+                "Для PDF, EPUB, FB2 и DjVu нужен MuPDF. "
+                "Переустановите превью через install.sh или установите python3-pymupdf."
+            )
+        try:
+            self.document = pymupdf.open(path)
+            self.page_count = self.document.page_count
+        except Exception as exc:
+            raise RuntimeError(f"MuPDF не смог открыть «{path}»: {exc}") from exc
+        if self.page_count < 1:
+            self.document.close()
+            raise RuntimeError(f"Документ «{path}» не содержит страниц")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.document.close()
+
+    def close(self):
+        self.document.close()
+
+    def render_page(self, page_index: int, output: Path, max_dimension: int) -> None:
+        try:
+            page = self.document.load_page(page_index)
+            rect = page.rect
+            scale = min(max_dimension / rect.width, max_dimension / rect.height)
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale), alpha=False, annots=True
+            )
+            temporary = output.with_name(f"{output.stem}.tmp.png")
+            pixmap.save(str(temporary))
+            temporary.replace(output)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Не удалось отрендерить страницу {page_index + 1}: {exc}"
+            ) from exc
+
+
+class DjvuRenderer:
+    def __init__(self, path: str):
+        self.path = path
+        result = _run_conversion(
+            ["djvused", path, "-e", "n"], Path(path), "djvulibre-bin"
+        )
+        try:
+            self.page_count = int(result.stdout.strip())
+        except ValueError as exc:
+            raise RuntimeError(f"djvused не сообщил число страниц «{path}»") from exc
+        if self.page_count < 1:
+            raise RuntimeError(f"Документ «{path}» не содержит страниц")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        pass
+
+    def close(self):
+        pass
+
+    def render_page(self, page_index: int, output: Path, max_dimension: int) -> None:
+        with tempfile.TemporaryDirectory(prefix=".djvu-page-", dir=output.parent) as directory:
+            pdf_path = Path(directory) / "page.pdf"
+            _run_conversion(
+                [
+                    "ddjvu", "-format=pdf", f"-page={page_index + 1}",
+                    self.path, str(pdf_path),
+                ],
+                Path(self.path),
+                "djvulibre-bin",
+            )
+            with DocumentRenderer(str(pdf_path)) as renderer:
+                renderer.render_page(0, output, max_dimension)
+
+
+def open_document_renderer(path: str):
+    if Path(path).suffix.lower() in _DJVU_EXTENSIONS:
+        return DjvuRenderer(path)
+    return DocumentRenderer(path)
+
+
+_OFFICE_EXTENSIONS = frozenset({
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".odt", ".ods", ".odp", ".odg", ".odf",
+})
+_EBOOK_EXTENSIONS = frozenset({".epub", ".fb2"})
+_DJVU_EXTENSIONS = frozenset({".djvu", ".djv"})
+_IMAGE_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".jpe", ".png", ".gif", ".bmp", ".dib", ".webp",
+    ".tif", ".tiff", ".svg", ".svgz", ".ico", ".avif", ".heic",
+    ".heif", ".jxl", ".pnm", ".pbm", ".pgm", ".ppm", ".xpm",
+})
+_VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".qt", ".wmv",
+    ".mpg", ".mpeg", ".mpe", ".mpv", ".m2v", ".ts", ".m2ts", ".mts",
+    ".flv", ".f4v", ".3gp", ".3g2", ".ogv", ".vob",
+})
+_AUDIO_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".wave", ".flac", ".ogg", ".oga", ".opus", ".m4a",
+    ".aac", ".wma", ".aif", ".aiff", ".aifc", ".ape", ".mid", ".midi",
+    ".amr", ".au", ".snd",
+})
+_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".text", ".log", ".md", ".markdown", ".mdown", ".mkd",
+    ".rst", ".adoc", ".asciidoc", ".org", ".csv", ".tsv", ".json",
+    ".jsonl", ".ndjson", ".xml", ".xsd", ".xsl", ".xslt", ".html",
+    ".htm", ".xhtml", ".css", ".scss", ".sass", ".less", ".js", ".mjs",
+    ".cjs", ".jsx", ".ts", ".tsx", ".py", ".pyw", ".pyi", ".java",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".cs",
+    ".go", ".rs", ".rb", ".php", ".pl", ".pm", ".lua", ".r", ".swift",
+    ".kt", ".kts", ".scala", ".sh", ".bash", ".zsh", ".fish", ".ksh",
+    ".ps1", ".bat", ".cmd", ".sql", ".yaml", ".yml", ".toml", ".ini",
+    ".cfg", ".conf", ".properties", ".env", ".gitignore", ".gitattributes",
+    ".diff", ".patch", ".tex", ".bib", ".cmake", ".make", ".mk",
+    ".dockerfile", ".v", ".vhdl", ".hs", ".erl", ".ex", ".exs", ".clj",
+})
+_ARCHIVE_EXTENSIONS = frozenset({".zip", ".7z", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
+_TAR_EXTENSIONS = frozenset({".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
+_COMPRESSED_TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
+
+_OFFICE_MIME_TYPES = frozenset({
+    "application/msword",
+    "application/vnd.ms-word",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.graphics",
+    "application/vnd.oasis.opendocument.formula",
+})
+_EBOOK_MIME_TYPES = frozenset({
+    "application/epub+zip",
+    "application/x-fictionbook+xml",
+    "application/x-fb2+xml",
+    "text/fb2+xml",
+})
+_DJVU_MIME_TYPES = frozenset({
+    "image/vnd.djvu",
+    "image/x-djvu",
+    "image/x.djvu",
+})
+_ARCHIVE_MIME_TYPES = frozenset({
+    "application/zip",
+    "application/x-zip",
+    "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/x-gtar",
+    "application/x-compressed-tar",
+    "application/x-bzip-compressed-tar",
+    "application/x-xz-compressed-tar",
+})
+_TEXT_MIME_TYPES = frozenset({
+    "application/json", "application/ld+json", "application/xml",
+    "application/xhtml+xml", "application/javascript", "application/x-javascript",
+    "application/x-sh", "application/x-shellscript", "application/x-python",
+    "application/x-perl", "application/x-ruby", "application/x-php",
+    "application/sql", "application/yaml", "application/x-yaml",
+    "application/toml", "application/markdown", "application/x-markdown",
+})
+
+
+def read_text(path: str) -> TextData:
+    """Read at most one MiB of a UTF-8 text file."""
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(MAX_TEXT_BYTES + 1)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось прочитать текстовый файл «{path}»: {exc}") from exc
+
+    truncated = len(data) > MAX_TEXT_BYTES
+    data = data[:MAX_TEXT_BYTES]
+    if b"\x00" in data:
+        raise RuntimeError(
+            f"Файл «{path}» содержит NUL-байты и похож на бинарный; "
+            "откройте его в специализированной программе."
+        )
+    return TextData(data.decode("utf-8-sig", errors="replace"), truncated)
+
+
+def _is_compressed_tar(name: str) -> bool:
+    return name.endswith(_COMPRESSED_TAR_SUFFIXES)
+
+
+def format_kind(path: str, mime_type: str) -> str:
+    """Return the preview category for a path and its detected MIME type."""
+    mime = mime_type.partition(";")[0].strip().lower()
+    name = Path(path).name.lower()
+    suffix = Path(name).suffix
+
+    # These ZIP-based formats must win over their generic container MIME type.
+    if suffix in _OFFICE_EXTENSIONS:
+        return "office"
+    if suffix in _EBOOK_EXTENSIONS:
+        return "ebook"
+    if suffix in _DJVU_EXTENSIONS:
+        return "djvu"
+
+    if mime == "application/pdf" or suffix == ".pdf":
+        return "pdf"
+    if mime in _DJVU_MIME_TYPES:
+        return "djvu"
+    if mime in _OFFICE_MIME_TYPES:
+        return "office"
+    if mime in _EBOOK_MIME_TYPES:
+        return "ebook"
+    if mime.startswith("image/"):
+        return "image"
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("audio/"):
+        return "audio"
+    if mime.startswith("text/") or mime in _TEXT_MIME_TYPES or mime.endswith(("+xml", "+json")):
+        return "text"
+    if mime in _ARCHIVE_MIME_TYPES:
+        return "archive"
+
+    if suffix in _IMAGE_EXTENSIONS:
+        return "image"
+    if suffix in _VIDEO_EXTENSIONS:
+        return "video"
+    if suffix in _AUDIO_EXTENSIONS:
+        return "audio"
+    if suffix in _TEXT_EXTENSIONS or name in {
+        "makefile", "dockerfile", "containerfile", "rakefile", "gemfile",
+    }:
+        return "text"
+    if suffix in _ARCHIVE_EXTENSIONS or _is_compressed_tar(name):
+        return "archive"
+    return "unsupported"
+
+
+def _process_output(result: subprocess.CompletedProcess[str]) -> str:
+    details = "\n".join(
+        part.strip() for part in (result.stderr, result.stdout) if part and part.strip()
+    )
+    if len(details) > 2000:
+        details = details[-2000:]
+    return details
+
+
+def _run_conversion(command: list[str], source: Path, package: str) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_CONVERSION_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Не найдена программа «{command[0]}». Для преобразования «{source.name}» "
+            f"установите пакет Ubuntu: sudo apt install {package}."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Преобразование файла «{source.name}» заняло больше "
+            f"{_CONVERSION_TIMEOUT} секунд и было остановлено."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось запустить преобразование «{source.name}»: {exc}") from exc
+
+    if result.returncode != 0:
+        details = _process_output(result)
+        message = f"Не удалось преобразовать файл «{source.name}» в PDF."
+        if details:
+            message += f"\n{details}"
+        raise RuntimeError(message)
+    return result
+
+
+def convert_to_pdf(path: str, output_dir: str) -> str:
+    """Convert an office document to a validated PDF."""
+    source = Path(path)
+    kind = format_kind(path, "")
+    if kind != "office":
+        raise RuntimeError(f"Формат файла «{source.name}» нельзя преобразовать в PDF этим модулем.")
+    if not source.is_file():
+        raise RuntimeError(f"Исходный файл для преобразования не найден: «{path}».")
+
+    output_directory = Path(output_dir)
+    try:
+        output_directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось создать каталог для PDF «{output_dir}»: {exc}") from exc
+    output_path = output_directory / f"{source.stem}.pdf"
+
+    if kind == "office":
+        with tempfile.TemporaryDirectory(prefix=".lo-profile-", dir=output_directory) as profile:
+            profile_uri = Path(profile).resolve().as_uri()
+            result = _run_conversion(
+                [
+                    "soffice", "--headless", f"-env:UserInstallation={profile_uri}",
+                    "--convert-to", "pdf", "--outdir", str(output_directory), str(source),
+                ],
+                source,
+                "libreoffice",
+            )
+
+    try:
+        valid = output_path.is_file() and output_path.stat().st_size > 0
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось проверить созданный PDF «{output_path}»: {exc}") from exc
+    if not valid:
+        message = f"Преобразование завершилось, но PDF «{output_path}» отсутствует или пуст."
+        details = _process_output(result)
+        if details:
+            message += f"\n{details}"
+        raise RuntimeError(message)
+    return str(output_path)
+
+
+def _format_zip_modified(date_time: tuple[int, ...]) -> str:
+    try:
+        return datetime(*date_time).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _format_tar_modified(timestamp: float) -> str:
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, TypeError, ValueError):
+        return ""
+
+
+def _list_zip(path: str) -> list[ArchiveEntry]:
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            return [
+                ArchiveEntry(
+                    name=info.filename,
+                    size=info.file_size,
+                    modified=_format_zip_modified(info.date_time),
+                    is_directory=info.is_dir(),
+                )
+                for info in archive.infolist()
+            ]
+    except (OSError, EOFError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        raise RuntimeError(f"Не удалось прочитать ZIP-архив «{path}»: {exc}") from exc
+
+
+def _list_tar(path: str) -> list[ArchiveEntry]:
+    try:
+        with tarfile.open(path, mode="r:*") as archive:
+            return [
+                ArchiveEntry(
+                    name=info.name,
+                    size=info.size,
+                    modified=_format_tar_modified(info.mtime),
+                    is_directory=info.isdir(),
+                )
+                for info in archive.getmembers()
+            ]
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise RuntimeError(f"Не удалось прочитать TAR-архив «{path}»: {exc}") from exc
+
+
+def _parse_7z_listing(output: str) -> list[ArchiveEntry]:
+    entries: list[ArchiveEntry] = []
+    fields: dict[str, str] = {}
+
+    def append_entry() -> None:
+        if "Path" not in fields:
+            return
+        try:
+            size = int(fields["Size"]) if fields.get("Size") else None
+        except ValueError:
+            size = None
+        attributes = fields.get("Attributes", "")
+        entries.append(ArchiveEntry(
+            name=fields["Path"],
+            size=size,
+            modified=fields.get("Modified", ""),
+            is_directory=fields.get("Folder") == "+" or attributes[:1].lower() == "d",
+        ))
+
+    for line in output.splitlines():
+        if not line.strip():
+            append_entry()
+            fields = {}
+            continue
+        key, separator, value = line.partition(" = ")
+        if separator:
+            fields[key] = value
+    append_entry()
+    return entries
+
+
+def _list_7z(path: str) -> list[ArchiveEntry]:
+    command = ["7z", "l", "-slt", "-ba", "--", path]
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_ARCHIVE_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "Не найдена программа «7z». Для просмотра 7z-архивов установите "
+            "пакет Ubuntu: sudo apt install p7zip-full."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Чтение 7z-архива «{path}» заняло больше {_ARCHIVE_TIMEOUT} секунд и было остановлено."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось запустить чтение 7z-архива «{path}»: {exc}") from exc
+
+    if result.returncode != 0:
+        details = _process_output(result)
+        message = f"Не удалось прочитать 7z-архив «{path}»."
+        if details:
+            message += f"\n{details}"
+        raise RuntimeError(message)
+    return _parse_7z_listing(result.stdout)
+
+
+def list_archive(path: str) -> list[ArchiveEntry]:
+    """List archive metadata without extracting any members."""
+    name = Path(path).name.lower()
+    suffix = Path(name).suffix
+    if suffix == ".7z":
+        return _list_7z(path)
+    if suffix == ".zip":
+        return _list_zip(path)
+    if suffix in _TAR_EXTENSIONS or _is_compressed_tar(name):
+        return _list_tar(path)
+    raise RuntimeError(f"Неподдерживаемый формат архива «{path}». Поддерживаются ZIP, TAR и 7z.")
