@@ -4,8 +4,9 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
 gi.require_version("Atk", "1.0")
-from gi.repository import Atk, Gdk, Gio, GLib, GObject, Gtk
+from gi.repository import Atk, Gdk, GdkX11, Gio, GLib, GObject, Gtk
 
 BUS_NAME = "org.nemo.Preview.Navigation"
 BUS_PATH = "/org/nemo/Preview/Navigation"
@@ -15,6 +16,7 @@ BUS_XML = """
     <method name="Navigate">
       <arg type="i" direction="in" name="keyval" />
       <arg type="s" direction="in" name="currentUri" />
+      <arg type="i" direction="in" name="sourceXid" />
     </method>
   </interface>
 </node>
@@ -44,8 +46,8 @@ class PreviewNavigationService:
     def on_method_call(self, connection, sender, path, interface, method, parameters, invocation):
         try:
             if method == "Navigate":
-                keyval, current_uri = parameters.unpack()
-                self.navigate(keyval, current_uri)
+                keyval, current_uri, source_xid = parameters.unpack()
+                self.navigate(keyval, current_uri, source_xid)
             invocation.return_value(None)
         except Exception as error:
             invocation.return_error_literal(Gio.dbus_error_quark(), Gio.DBusError.FAILED, str(error))
@@ -57,8 +59,20 @@ class PreviewNavigationService:
             if GObject.type_name(window) in ("NemoWindow", "NemoDesktopWindow")
         ]
 
-    def remember_active_window(self):
+    def remember_active_window(self, source_xid):
         windows = self.nemo_windows()
+        if source_xid:
+            source_xid &= 0xFFFFFFFF
+            self.last_window = next(
+                (
+                    window
+                    for window in windows
+                    if window.get_window() is not None
+                    and GdkX11.X11Window.get_xid(window.get_window()) == source_xid
+                ),
+                None,
+            )
+            return
         active = next((window for window in windows if window.is_active()), None)
         if active is not None:
             self.last_window = active
@@ -199,8 +213,8 @@ class PreviewNavigationService:
             return None
         return uri
 
-    def navigate(self, keyval, current_uri):
-        self.remember_active_window()
+    def navigate(self, keyval, current_uri, source_xid):
+        self.remember_active_window(source_xid)
         if self.last_window is None:
             raise RuntimeError("Окно Nemo не найдено")
         widget = self.file_widget(self.last_window)

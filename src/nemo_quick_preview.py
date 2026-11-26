@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """D-Bus quick previewer for common file formats in Nemo."""
 
+import hashlib
 import json
 from pathlib import Path
 import signal
@@ -67,9 +68,10 @@ class PreviewWindow(Gtk.Window):
         self.pdf_path = None
         self.pdf_page_count = 0
         self.pdf_page_index = 0
+        self.pdf_sidecar_path = None
+        self.pdf_content_hash = None
         self.pdf_temp_dir = None
         self.pdf_drawing_area = None
-        self.pdf_preloading = False
         self.pdf_render_lock = threading.Lock()
         self.file_title = "Nemo Preview"
         self.title_timeout_id = 0
@@ -93,6 +95,7 @@ class PreviewWindow(Gtk.Window):
         self.connect("delete-event", self.on_delete)
         self.connect("map-event", self.on_map_event)
         self.connect("window-state-event", self.on_window_state_event)
+        self.connect("configure-event", self.on_configure_event)
 
         style = Gtk.CssProvider()
         style.load_from_data(
@@ -147,8 +150,6 @@ class PreviewWindow(Gtk.Window):
         title = self.file_title
         if self.pdf_path is not None and self.pdf_page_count:
             title += f" — {self.pdf_page_index + 1}/{self.pdf_page_count}"
-            if self.pdf_preloading:
-                title += " — фоновая загрузка…"
         self.set_title(title)
 
     def restore_title(self):
@@ -161,6 +162,19 @@ class PreviewWindow(Gtk.Window):
             GLib.Source.remove(self.title_timeout_id)
         self.set_title(text)
         self.title_timeout_id = GLib.timeout_add(1500, self.restore_title)
+
+    def on_configure_event(self, widget, event):
+        if self.remember_geometry:
+            x, y = self.get_position()
+            width, height = self.get_size()
+            geometry = (x, y, width, height)
+            if geometry != self.saved_geometry:
+                self.saved_geometry = geometry
+                try:
+                    self.save_geometry()
+                except OSError as error:
+                    self.show_status(f"Nemo Preview — ошибка: {error}")
+        return False
 
     def toggle_geometry(self):
         if self.remember_geometry:
@@ -250,8 +264,9 @@ class PreviewWindow(Gtk.Window):
         self.pdf_path = None
         self.pdf_page_count = 0
         self.pdf_page_index = 0
+        self.pdf_sidecar_path = None
+        self.pdf_content_hash = None
         self.pdf_drawing_area = None
-        self.pdf_preloading = False
         if self.pdf_temp_dir is not None:
             self.pdf_temp_dir.cleanup()
             self.pdf_temp_dir = None
@@ -393,9 +408,8 @@ class PreviewWindow(Gtk.Window):
         self.update_title()
         self.present_preview(850, 600)
 
-    def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None, fast=False):
-        suffix = "-fast" if fast else ""
-        output = temp_dir / f"page-{page_index + 1}{suffix}.png"
+    def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None):
+        output = temp_dir / f"page-{page_index + 1}.png"
         with self.pdf_render_lock:
             if output.exists():
                 return output
@@ -403,7 +417,7 @@ class PreviewWindow(Gtk.Window):
             if owns_renderer:
                 renderer = open_document_renderer(path)
             try:
-                renderer.render_page(page_index, output, 900 if fast else 2000)
+                renderer.render_page(page_index, output, 2000)
             finally:
                 if owns_renderer:
                     renderer.close()
@@ -412,6 +426,41 @@ class PreviewWindow(Gtk.Window):
     def render_pdf_page(self, path, temp_dir, page_index):
         output = self.render_pdf_page_file(path, temp_dir, page_index)
         return GdkPixbuf.Pixbuf.new_from_file(str(output))
+
+    def load_pdf_position(self, source_path):
+        digest = hashlib.sha256()
+        with open(source_path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        content_hash = digest.hexdigest()
+        sidecar_path = Path(source_path).with_name(f"sha256-{content_hash}.spt")
+        try:
+            data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version") != 1:
+                raise ValueError("Неподдерживаемый формат sidecar-файла")
+            if data.get("hash") != f"sha256:{content_hash}":
+                raise ValueError("Хэш исходного файла не совпадает")
+            page = data["page"]
+            if type(page) is not int or page < 1:
+                raise ValueError("Некорректный номер страницы")
+        except FileNotFoundError:
+            return sidecar_path, content_hash, 0
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            print(f"Не удалось загрузить позицию чтения: {error}", file=sys.stderr)
+            return sidecar_path, content_hash, 0
+        return sidecar_path, content_hash, page - 1
+
+    def save_pdf_position(self):
+        temporary = self.pdf_sidecar_path.with_name(self.pdf_sidecar_path.name + ".tmp")
+        temporary.write_text(
+            json.dumps({
+                "version": 1,
+                "hash": f"sha256:{self.pdf_content_hash}",
+                "page": self.pdf_page_index + 1,
+            }),
+            encoding="utf-8",
+        )
+        temporary.replace(self.pdf_sidecar_path)
 
     def change_pdf_page(self, direction):
         if self.pdf_path is None:
@@ -428,41 +477,60 @@ class PreviewWindow(Gtk.Window):
         self.image_pixbuf = pixbuf
         self.update_title()
         self.pdf_drawing_area.queue_draw()
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения страницы: {error}")
 
-    def show_pdf_path(self, path, temp_dir):
+    def show_pdf_path(self, path, temp_dir, source_path):
         generation = self.preview_generation
         self.show_message("Загрузка PDF…")
         try:
             threading.Thread(
                 target=self.load_pdf_worker,
-                args=(path, temp_dir, generation),
+                args=(path, temp_dir, source_path, generation),
                 daemon=True,
             ).start()
         except Exception:
             temp_dir.cleanup()
             raise
 
-    def load_pdf_worker(self, path, temp_dir, generation):
+    def load_pdf_worker(self, path, temp_dir, source_path, generation):
         try:
+            sidecar_path, content_hash, page_index = self.load_pdf_position(source_path)
             with open_document_renderer(path) as renderer:
                 page_count = renderer.page_count
+                page_index = min(page_index, page_count - 1)
                 image_path = self.render_pdf_page_file(
-                    path, Path(temp_dir.name), 0, renderer=renderer, fast=True
+                    path, Path(temp_dir.name), page_index, renderer=renderer
                 )
         except Exception as error:
             GLib.idle_add(self.finish_pdf_error, temp_dir, generation, str(error))
         else:
             GLib.idle_add(
-                self.finish_pdf_load, path, temp_dir, generation, page_count, image_path
+                self.finish_pdf_load,
+                path,
+                temp_dir,
+                generation,
+                page_count,
+                page_index,
+                image_path,
+                sidecar_path,
+                content_hash,
             )
 
-    def finish_pdf_load(self, path, temp_dir, generation, page_count, image_path):
+    def finish_pdf_load(
+        self, path, temp_dir, generation, page_count, page_index, image_path,
+        sidecar_path, content_hash,
+    ):
         if self.preview_is_stale(generation):
             temp_dir.cleanup()
             return False
         try:
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
-            self.display_pdf(path, temp_dir, page_count, pixbuf)
+            self.display_pdf(
+                path, temp_dir, page_count, page_index, pixbuf, sidecar_path, content_hash
+            )
         except Exception as error:
             temp_dir.cleanup()
             self.show_message(f"Не удалось открыть PDF:\n{error}")
@@ -474,17 +542,20 @@ class PreviewWindow(Gtk.Window):
             self.show_message(f"Не удалось открыть PDF:\n{message}")
         return False
 
-    def display_pdf(self, path, temp_dir, page_count, pixbuf):
+    def display_pdf(
+        self, path, temp_dir, page_count, page_index, pixbuf, sidecar_path, content_hash
+    ):
         image = Gtk.DrawingArea()
         image.set_size_request(1, 1)
         self.replace_content(image)
         self.pdf_path = path
         self.pdf_page_count = page_count
-        self.pdf_page_index = 0
+        self.pdf_page_index = page_index
+        self.pdf_sidecar_path = sidecar_path
+        self.pdf_content_hash = content_hash
         self.pdf_temp_dir = temp_dir
         self.pdf_drawing_area = image
         self.image_pixbuf = pixbuf
-        self.pdf_preloading = True
         image.connect("draw", self.draw_image)
         self.update_title()
 
@@ -498,67 +569,10 @@ class PreviewWindow(Gtk.Window):
             max(240, int(pixbuf.get_width() * scale)),
             max(160, int(pixbuf.get_height() * scale)),
         )
-        self.start_pdf_preload()
-
-    def start_pdf_preload(self):
-        if not self.pdf_preloading:
-            return
-        try:
-            threading.Thread(
-                target=self.preload_pdf_pages,
-                args=(
-                    self.pdf_path,
-                    Path(self.pdf_temp_dir.name),
-                    self.pdf_page_count,
-                    self.preview_generation,
-                ),
-                daemon=True,
-            ).start()
-        except Exception as error:
-            self.pdf_preloading = False
-            self.update_title()
-            print(f"Не удалось запустить фоновую загрузку PDF: {error}", file=sys.stderr)
-
-    def preload_pdf_pages(self, path, temp_dir, page_count, generation):
-        error_message = None
-        try:
-            with open_document_renderer(path) as renderer:
-                for page_index in range(page_count):
-                    if self.preview_is_stale(generation):
-                        return
-                    image_path = self.render_pdf_page_file(
-                        path, temp_dir, page_index, renderer=renderer
-                    )
-                    GLib.idle_add(
-                        self.finish_preloaded_pdf_page, generation, page_index, image_path
-                    )
-        except Exception as error:
-            error_message = str(error)
-        GLib.idle_add(self.finish_pdf_preload, generation, error_message)
-
-    def finish_preloaded_pdf_page(self, generation, page_index, image_path):
-        if self.preview_is_stale(generation) or page_index != self.pdf_page_index:
-            return False
-        try:
-            self.image_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
-            if self.pdf_drawing_area is not None:
-                self.pdf_drawing_area.queue_draw()
-        except Exception as error:
-            print(f"Не удалось обновить страницу PDF: {error}", file=sys.stderr)
-        return False
-
-    def finish_pdf_preload(self, generation, error_message):
-        if self.preview_is_stale(generation):
-            return False
-        self.pdf_preloading = False
-        self.update_title()
-        if error_message:
-            print(f"Фоновая загрузка PDF остановлена: {error_message}", file=sys.stderr)
-        return False
 
     def show_pdf(self, file):
         path = self.local_path(file)
-        self.show_pdf_path(path, tempfile.TemporaryDirectory(prefix="nemo-quick-preview-"))
+        self.show_pdf_path(path, tempfile.TemporaryDirectory(prefix="nemo-quick-preview-"), path)
 
     def show_converted_pdf(self, file):
         path = self.local_path(file)
@@ -581,17 +595,17 @@ class PreviewWindow(Gtk.Window):
         except Exception as error:
             GLib.idle_add(self.finish_conversion_error, temp_dir, generation, str(error))
         else:
-            GLib.idle_add(self.finish_converted_pdf, pdf_path, temp_dir, generation)
+            GLib.idle_add(self.finish_converted_pdf, path, pdf_path, temp_dir, generation)
 
     def preview_is_stale(self, generation):
         return generation != self.preview_generation
 
-    def finish_converted_pdf(self, pdf_path, temp_dir, generation):
+    def finish_converted_pdf(self, source_path, pdf_path, temp_dir, generation):
         if self.preview_is_stale(generation):
             temp_dir.cleanup()
             return False
         try:
-            self.show_pdf_path(pdf_path, temp_dir)
+            self.show_pdf_path(pdf_path, temp_dir, source_path)
         except Exception as error:
             self.show_message(f"Не удалось открыть преобразованный PDF:\n{error}")
         return False
@@ -927,6 +941,7 @@ class PreviewService:
         self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.window = PreviewWindow(self.navigate)
         self.registration_id = None
+        self.source_xid = 0
 
     def on_bus_acquired(self, connection, name):
         node = Gio.DBusNodeInfo.new_for_xml(BUS_XML)
@@ -952,14 +967,18 @@ class PreviewService:
 
     def navigate(self, keyval):
         self.call_navigation(
-            "Navigate", GLib.Variant("(is)", (keyval, self.window.current_uri or ""))
+            "Navigate",
+            GLib.Variant(
+                "(isi)", (keyval, self.window.current_uri or "", self.source_xid)
+            ),
         )
 
     def on_method_call(self, connection, sender, path, interface, method, parameters, invocation):
         try:
             if method == "ShowFile":
-                uri, _xid, close_if_already_shown = parameters.unpack()
-                # The preview is top-level; Nemo's optional X11 parent ID is not required.
+                uri, xid, close_if_already_shown = parameters.unpack()
+                if xid:
+                    self.source_xid = xid
                 self.window.show_file(uri, close_if_already_shown)
             elif method == "Close":
                 self.window.close_preview()
