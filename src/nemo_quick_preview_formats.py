@@ -152,6 +152,9 @@ _IMAGE_EXTENSIONS = frozenset({
 })
 _RAW_EXTENSIONS = frozenset({".cr2", ".nef", ".arw", ".dng"})
 _FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2"})
+_HTML_EXTENSIONS = frozenset({".html", ".htm", ".xhtml"})
+_RENDERED_IMAGE_EXTENSIONS = frozenset({".psd", ".xcf"})
+_MODEL_EXTENSIONS = frozenset({".stl", ".obj"})
 _VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".qt", ".wmv",
     ".mpg", ".mpeg", ".mpe", ".mpv", ".m2v", ".ts", ".m2ts", ".mts",
@@ -253,6 +256,25 @@ _FONT_MIME_TYPES = frozenset({
     "application/x-font-ttf",
     "application/x-font-otf",
 })
+_HTML_MIME_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_RENDERED_IMAGE_MIME_TYPES = frozenset({
+    "image/vnd.adobe.photoshop",
+    "application/x-photoshop",
+    "application/photoshop",
+    "image/x-xcf",
+    "application/x-xcf",
+})
+_MODEL_MIME_TYPES = frozenset({
+    "model/stl",
+    "model/obj",
+    "application/sla",
+    "application/vnd.ms-pki.stl",
+    "text/x-obj",
+})
+_AI_MIME_TYPES = frozenset({
+    "application/illustrator",
+    "application/vnd.adobe.illustrator",
+})
 _TEXT_MIME_TYPES = frozenset({
     "application/json", "application/ld+json", "application/xml",
     "application/xhtml+xml", "application/javascript", "application/x-javascript",
@@ -340,6 +362,99 @@ def register_font(path: str) -> None:
         raise RuntimeError(f"Fontconfig не смог загрузить шрифт «{path}»")
 
 
+def render_html_to_pdf(path: str, output_dir: str) -> str:
+    try:
+        from weasyprint import HTML, URLFetcher
+    except ImportError as exc:
+        raise RuntimeError("Для HTML-рендера нужен пакет weasyprint.") from exc
+
+    output = Path(output_dir) / "document.pdf"
+    fetcher = URLFetcher(allowed_protocols=("file", "data"))
+    HTML(filename=path, url_fetcher=fetcher).write_pdf(str(output))
+    return str(output)
+
+
+def render_image_preview(path: str, output_dir: str) -> str:
+    output = Path(output_dir) / "preview.png"
+    source = f"{path}[0]" if Path(path).suffix.lower() == ".psd" else path
+    _run_conversion(
+        ["convert", source, "-flatten", "-resize", "2000x2000>", str(output)],
+        Path(path),
+        "imagemagick",
+        "PNG",
+    )
+    return str(output)
+
+
+def convert_ai_to_pdf(path: str, output_dir: str) -> str:
+    source = Path(path)
+    if source.stat().st_size == 0:
+        raise RuntimeError(f"AI-файл «{source.name}» пуст")
+    if pymupdf is not None:
+        try:
+            document = pymupdf.open(path)
+            try:
+                if document.page_count > 0:
+                    return path
+            finally:
+                document.close()
+        except Exception:
+            pass
+    output = Path(output_dir) / "document.pdf"
+    _run_conversion(
+        [
+            "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+            "-sDEVICE=pdfwrite", f"-sOutputFile={output}", path,
+        ],
+        source,
+        "ghostscript",
+    )
+    return str(output)
+
+
+def render_model_preview(path: str, output_dir: str) -> str:
+    try:
+        import numpy as np
+        import trimesh
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    except ImportError as exc:
+        raise RuntimeError("Для STL/OBJ нужны пакеты trimesh и matplotlib.") from exc
+
+    mesh = trimesh.load(path, force="mesh", process=False)
+    vertices = np.asarray(mesh.vertices)
+    faces = np.asarray(mesh.faces)
+    if vertices.size == 0 or faces.size == 0:
+        raise RuntimeError(f"Модель «{path}» не содержит граней")
+    # shortcut: очень большие модели отображаются с прореженными гранями, полный LOD нужен при интерактивном 3D.
+    if len(faces) > 50000:
+        faces = faces[::int(np.ceil(len(faces) / 50000))]
+    bounds = np.asarray(mesh.bounds)
+    if bounds.shape != (2, 3) or not np.isfinite(bounds).all():
+        raise RuntimeError(f"Не удалось определить размеры модели «{path}»")
+    center = bounds.mean(axis=0)
+    radius = max(float((bounds[1] - bounds[0]).max()) / 2, 1e-9)
+
+    figure = Figure(figsize=(8, 8), dpi=160)
+    canvas = FigureCanvasAgg(figure)
+    axes = figure.add_subplot(111, projection="3d")
+    axes.add_collection3d(Poly3DCollection(
+        vertices[faces], facecolor="#4c78a8", edgecolor="#17252f", linewidth=0.05
+    ))
+    axes.set_xlim(center[0] - radius, center[0] + radius)
+    axes.set_ylim(center[1] - radius, center[1] + radius)
+    axes.set_zlim(center[2] - radius, center[2] + radius)
+    axes.set_box_aspect((1, 1, 1))
+    axes.view_init(elev=25, azim=45)
+    axes.set_axis_off()
+    figure.subplots_adjust(left=0, right=1, bottom=0, top=1)
+    output = Path(output_dir) / "preview.png"
+    canvas.print_png(str(output))
+    figure.clear()
+    return str(output)
+
+
 def _is_compressed_tar(name: str) -> bool:
     return name.endswith(_COMPRESSED_TAR_SUFFIXES)
 
@@ -361,6 +476,14 @@ def format_kind(path: str, mime_type: str) -> str:
         return "raw"
     if suffix in _FONT_EXTENSIONS:
         return "font"
+    if suffix in _HTML_EXTENSIONS:
+        return "html"
+    if suffix in _RENDERED_IMAGE_EXTENSIONS:
+        return "rendered_image"
+    if suffix in _MODEL_EXTENSIONS:
+        return "model"
+    if suffix == ".ai":
+        return "ai"
 
     if mime == "application/pdf" or suffix == ".pdf":
         return "pdf"
@@ -374,6 +497,14 @@ def format_kind(path: str, mime_type: str) -> str:
         return "raw"
     if mime in _FONT_MIME_TYPES:
         return "font"
+    if mime in _HTML_MIME_TYPES:
+        return "html"
+    if mime in _RENDERED_IMAGE_MIME_TYPES:
+        return "rendered_image"
+    if mime in _MODEL_MIME_TYPES:
+        return "model"
+    if mime in _AI_MIME_TYPES:
+        return "ai"
     if mime.startswith("image/"):
         return "image"
     if mime.startswith("video/"):
@@ -409,7 +540,9 @@ def _process_output(result: subprocess.CompletedProcess[str]) -> str:
     return details
 
 
-def _run_conversion(command: list[str], source: Path, package: str) -> subprocess.CompletedProcess[str]:
+def _run_conversion(
+    command: list[str], source: Path, package: str, target: str = "PDF"
+) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
             command,
@@ -435,7 +568,7 @@ def _run_conversion(command: list[str], source: Path, package: str) -> subproces
 
     if result.returncode != 0:
         details = _process_output(result)
-        message = f"Не удалось преобразовать файл «{source.name}» в PDF."
+        message = f"Не удалось преобразовать файл «{source.name}» в {target}."
         if details:
             message += f"\n{details}"
         raise RuntimeError(message)

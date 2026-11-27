@@ -31,7 +31,9 @@
 
 ## Поддерживаемые форматы
 
-- Изображения и видео; RAW CR2/NEF/ARW/DNG декодируются через LibRaw/rawpy.
+- Изображения и видео; RAW CR2/NEF/ARW/DNG декодируются через LibRaw/rawpy. PSD/XCF преобразуются через ImageMagick, AI — через MuPDF или Ghostscript.
+- STL и OBJ: offscreen-рендер 3D-геометрии через trimesh и Matplotlib.
+- HTML: статический рендер через WeasyPrint без JavaScript и сетевых ресурсов; при ошибке доступен текстовый fallback.
 - Шрифты TTF, OTF, WOFF и WOFF2: название, начертание, образцы текста и символы.
 - Текст, Markdown и исходный код: загружается не более 1 МиБ, синтаксис подсвечивается через GtkSourceView. При превышении ограничения внизу окна отображается предупреждение.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF и VSD: LibreOffice преобразует документ во временный PDF.
@@ -52,6 +54,9 @@
 - LibreOffice для офисных документов, ODF, RTF и VSD.
 - `rawpy`/LibRaw для RAW CR2, NEF, ARW и DNG.
 - FontTools и Brotli для шрифтов; WOFF/WOFF2 преобразуются во временный TTF, Fontconfig регистрирует шрифт для Pango.
+- WeasyPrint для статического HTML-рендера.
+- ImageMagick для PSD/XCF и Ghostscript для PostScript-вариантов AI.
+- trimesh, NumPy и Matplotlib для offscreen-рендера STL/OBJ.
 - `p7zip-full` для 7z, ISO и CAB; ZIP и TAR читаются средствами Python. Для RAR нужен `p7zip-rar` или `unrar`.
 
 Для Ubuntu:
@@ -63,7 +68,7 @@ sudo apt install \
   gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
   gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  libreoffice p7zip-full unrar
+  libreoffice p7zip-full unrar imagemagick ghostscript
 ```
 
 Штатный пакет `nemo-preview` не требуется. Пользовательский D-Bus service имеет приоритет над одноимённым системным сервисом.
@@ -111,6 +116,7 @@ Nemo-preview/
 - Аудио использует `GstPbutils.Discoverer` для тегов и обложки, а `playbin` — для воспроизведения и перемотки. Аудио и видео используют общие Space play/pause, ускоряющуюся перемотку Shift+стрелки и SHA-256 sidecar с позицией в секундах.
 - RAW декодируется в фоновом потоке через rawpy: сначала извлекается встроенный JPEG/bitmap, при его отсутствии выполняется полное декодирование. Результат показывается общим image renderer.
 - TTF/OTF регистрируются в Fontconfig напрямую; WOFF/WOFF2 сначала преобразуются FontTools во временный TTF. Образцы текста выводятся через Pango.
+- HTML рендерится WeasyPrint в фоновом потоке. JavaScript не исполняется, HTTP/HTTPS/FTP-ресурсы блокируются; при ошибке открывается прежний текстовый preview. PDF-совместимый AI открывается MuPDF, PostScript AI преобразуется Ghostscript. PSD/XCF и STL/OBJ рендерятся во временные PNG через ImageMagick и Matplotlib Agg соответственно.
 - ZIP/TAR читаются через `zipfile`/`tarfile`, 7z/ISO/CAB — через `7z l -slt`, RAR — через 7z с fallback на `unrar lt`; содержимое элементов не извлекается.
 - Сервис запускается с `GDK_BACKEND=x11`. Это необходимо для сохранения абсолютной позиции окна: Wayland не предоставляет приложению такой возможности. Требуется работающий XWayland.
 

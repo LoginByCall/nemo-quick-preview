@@ -27,11 +27,15 @@ from nemo_quick_preview_formats import (
     MAX_TEXT_BYTES,
     open_document_renderer,
     convert_to_pdf,
+    convert_ai_to_pdf,
     format_kind,
     list_archive,
     prepare_font,
     read_text,
     register_font,
+    render_html_to_pdf,
+    render_image_preview,
+    render_model_preview,
     render_raw_preview,
 )
 
@@ -366,45 +370,54 @@ class PreviewWindow(Gtk.Window):
             stream.close(None)
         self.display_image(pixbuf)
 
-    def show_raw(self, file):
+    def show_rendered_image(self, file, renderer, loading_message):
         path = self.local_path(file)
-        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-raw-")
+        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-image-")
         generation = self.preview_generation
-        self.show_message("Загрузка RAW…")
+        self.show_message(loading_message)
         try:
             threading.Thread(
-                target=self.load_raw_worker,
-                args=(path, temp_dir, generation),
+                target=self.render_image_worker,
+                args=(path, temp_dir, generation, renderer),
                 daemon=True,
             ).start()
         except Exception:
             temp_dir.cleanup()
             raise
 
-    def load_raw_worker(self, path, temp_dir, generation):
+    def render_image_worker(self, path, temp_dir, generation, renderer):
         try:
-            image_path = render_raw_preview(path, temp_dir.name)
+            image_path = renderer(path, temp_dir.name)
         except Exception as error:
-            GLib.idle_add(self.finish_raw_load, temp_dir, generation, None, str(error))
+            GLib.idle_add(self.finish_rendered_image, temp_dir, generation, None, str(error))
         else:
-            GLib.idle_add(self.finish_raw_load, temp_dir, generation, image_path, None)
+            GLib.idle_add(self.finish_rendered_image, temp_dir, generation, image_path, None)
 
-    def finish_raw_load(self, temp_dir, generation, image_path, error_message):
+    def finish_rendered_image(self, temp_dir, generation, image_path, error_message):
         try:
             if self.preview_is_stale(generation):
                 return False
             if error_message is not None:
-                self.show_message(f"Не удалось открыть RAW:\n{error_message}")
+                self.show_message(f"Не удалось открыть изображение:\n{error_message}")
                 return False
             try:
                 pixbuf = GdkPixbuf.Pixbuf.new_from_file(image_path)
             except Exception as error:
-                self.show_message(f"Не удалось открыть RAW:\n{error}")
+                self.show_message(f"Не удалось открыть изображение:\n{error}")
             else:
                 self.display_image(pixbuf)
         finally:
             temp_dir.cleanup()
         return False
+
+    def show_raw(self, file):
+        self.show_rendered_image(file, render_raw_preview, "Загрузка RAW…")
+
+    def show_rendered_file(self, file):
+        self.show_rendered_image(file, render_image_preview, "Загрузка изображения…")
+
+    def show_model(self, file):
+        self.show_rendered_image(file, render_model_preview, "Загрузка 3D-модели…")
 
     def show_font(self, file):
         path = self.local_path(file)
@@ -715,24 +728,26 @@ class PreviewWindow(Gtk.Window):
         path = self.local_path(file)
         self.show_pdf_path(path, tempfile.TemporaryDirectory(prefix="nemo-quick-preview-"), path)
 
-    def show_converted_pdf(self, file):
+    def show_converted_pdf(
+        self, file, converter=convert_to_pdf, loading_message="Преобразование документа в PDF…"
+    ):
         path = self.local_path(file)
         temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-")
         generation = self.preview_generation
-        self.show_message("Преобразование документа в PDF…")
+        self.show_message(loading_message)
         try:
             threading.Thread(
                 target=self.convert_document_worker,
-                args=(path, temp_dir, generation),
+                args=(path, temp_dir, generation, converter),
                 daemon=True,
             ).start()
         except Exception:
             temp_dir.cleanup()
             raise
 
-    def convert_document_worker(self, path, temp_dir, generation):
+    def convert_document_worker(self, path, temp_dir, generation, converter):
         try:
-            pdf_path = convert_to_pdf(path, temp_dir.name)
+            pdf_path = converter(path, temp_dir.name)
         except Exception as error:
             GLib.idle_add(self.finish_conversion_error, temp_dir, generation, str(error))
         else:
@@ -755,6 +770,39 @@ class PreviewWindow(Gtk.Window):
         temp_dir.cleanup()
         if not self.preview_is_stale(generation):
             self.show_message(f"Не удалось преобразовать документ:\n{message}")
+        return False
+
+    def show_html(self, file, mime_type):
+        path = self.local_path(file)
+        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-html-")
+        generation = self.preview_generation
+        self.show_message("Загрузка HTML…")
+        try:
+            threading.Thread(
+                target=self.convert_html_worker,
+                args=(path, temp_dir, generation, file, mime_type),
+                daemon=True,
+            ).start()
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    def convert_html_worker(self, path, temp_dir, generation, file, mime_type):
+        try:
+            pdf_path = render_html_to_pdf(path, temp_dir.name)
+        except Exception as error:
+            GLib.idle_add(
+                self.finish_html_error, temp_dir, generation, file, mime_type, str(error)
+            )
+        else:
+            GLib.idle_add(self.finish_converted_pdf, path, pdf_path, temp_dir, generation)
+
+    def finish_html_error(self, temp_dir, generation, file, mime_type, message):
+        temp_dir.cleanup()
+        if not self.preview_is_stale(generation):
+            print(f"Не удалось отрендерить HTML: {message}", file=sys.stderr)
+            self.show_text(file, mime_type)
+            self.show_status("Nemo Preview — HTML показан как текст")
         return False
 
     def setup_media(self, uri):
@@ -1135,10 +1183,18 @@ class PreviewWindow(Gtk.Window):
             kind = format_kind(file.get_basename() or "", mime_type)
             if kind in ("pdf", "ebook", "djvu"):
                 self.show_pdf(file)
+            elif kind == "html":
+                self.show_html(file, mime_type)
+            elif kind == "ai":
+                self.show_converted_pdf(file, convert_ai_to_pdf, "Преобразование AI…")
             elif kind == "raw":
                 self.show_raw(file)
             elif kind == "font":
                 self.show_font(file)
+            elif kind == "rendered_image":
+                self.show_rendered_file(file)
+            elif kind == "model":
+                self.show_model(file)
             elif kind == "image":
                 self.show_image(file, uri)
             elif kind == "video":
