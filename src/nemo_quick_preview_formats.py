@@ -155,6 +155,8 @@ _FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2"})
 _HTML_EXTENSIONS = frozenset({".html", ".htm", ".xhtml"})
 _RENDERED_IMAGE_EXTENSIONS = frozenset({".psd", ".xcf"})
 _MODEL_EXTENSIONS = frozenset({".stl", ".obj"})
+_DWG_EXTENSIONS = frozenset({".dwg"})
+_ONENOTE_EXTENSIONS = frozenset({".one"})
 _VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".qt", ".wmv",
     ".mpg", ".mpeg", ".mpe", ".mpv", ".m2v", ".ts", ".m2ts", ".mts",
@@ -274,6 +276,21 @@ _MODEL_MIME_TYPES = frozenset({
 _AI_MIME_TYPES = frozenset({
     "application/illustrator",
     "application/vnd.adobe.illustrator",
+})
+_DWG_MIME_TYPES = frozenset({
+    "application/acad",
+    "application/x-acad",
+    "application/autocad",
+    "application/x-autocad",
+    "application/dwg",
+    "application/x-dwg",
+    "image/vnd.dwg",
+    "image/x-dwg",
+})
+_ONENOTE_MIME_TYPES = frozenset({
+    "application/onenote",
+    "application/msonenote",
+    "application/x-onenote",
 })
 _TEXT_MIME_TYPES = frozenset({
     "application/json", "application/ld+json", "application/xml",
@@ -412,6 +429,68 @@ def convert_ai_to_pdf(path: str, output_dir: str) -> str:
     return str(output)
 
 
+def convert_onenote_to_pdf(path: str, output_dir: str) -> str:
+    try:
+        from aspose.note import Document, SaveFormat
+    except ImportError as exc:
+        raise RuntimeError("Для OneNote нужен пакет aspose-note-foss с поддержкой PDF.") from exc
+
+    output = Path(output_dir) / "document.pdf"
+    try:
+        document = Document(path)
+        document.Save(str(output), SaveFormat.Pdf)
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось преобразовать OneNote «{Path(path).name}»: {exc}") from exc
+    return str(output)
+
+
+def render_dwg_preview(path: str, output_dir: str) -> str:
+    output_directory = Path(output_dir)
+    dxf_path = output_directory / "drawing.dxf"
+    _run_conversion(
+        ["dwg2dxf", "-o", str(dxf_path), path],
+        Path(path),
+        "libredwg",
+        "DXF",
+    )
+    try:
+        from ezdxf import recover
+        from ezdxf.addons.drawing import Frontend, RenderContext
+        from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+        from ezdxf.addons.drawing.properties import LayoutProperties
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+    except ImportError as exc:
+        raise RuntimeError("Для DWG нужны LibreDWG и пакет ezdxf.") from exc
+
+    try:
+        document, auditor = recover.readfile(str(dxf_path))
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось прочитать DXF после преобразования DWG: {exc}") from exc
+    if auditor.has_errors:
+        raise RuntimeError("Преобразованный DXF содержит критические ошибки")
+    # LibreDWG помечает экспортированные слои выключенными, хотя сами объекты присутствуют.
+    for layer in document.layers:
+        layer.on()
+
+    figure = Figure(figsize=(8, 8), dpi=160)
+    FigureCanvasAgg(figure)
+    axes = figure.add_axes([0, 0, 1, 1])
+    axes.set_axis_off()
+    context = RenderContext(document)
+    backend = MatplotlibBackend(axes)
+    layout = document.modelspace()
+    layout_properties = LayoutProperties.from_layout(layout)
+    layout_properties.set_colors("#FFFFFF")
+    Frontend(context, backend).draw_layout(
+        layout, finalize=True, layout_properties=layout_properties
+    )
+    output = output_directory / "preview.png"
+    figure.savefig(str(output), dpi=160, facecolor=axes.get_facecolor(), transparent=True)
+    figure.clear()
+    return str(output)
+
+
 def render_model_preview(path: str, output_dir: str) -> str:
     try:
         import numpy as np
@@ -482,6 +561,10 @@ def format_kind(path: str, mime_type: str) -> str:
         return "rendered_image"
     if suffix in _MODEL_EXTENSIONS:
         return "model"
+    if suffix in _DWG_EXTENSIONS:
+        return "dwg"
+    if suffix in _ONENOTE_EXTENSIONS:
+        return "onenote"
     if suffix == ".ai":
         return "ai"
 
@@ -505,6 +588,10 @@ def format_kind(path: str, mime_type: str) -> str:
         return "model"
     if mime in _AI_MIME_TYPES:
         return "ai"
+    if mime in _DWG_MIME_TYPES:
+        return "dwg"
+    if mime in _ONENOTE_MIME_TYPES:
+        return "onenote"
     if mime.startswith("image/"):
         return "image"
     if mime.startswith("video/"):

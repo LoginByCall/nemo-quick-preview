@@ -15,12 +15,32 @@ install -m 644 "$PROJECT_DIR/src/nemo_quick_preview_navigation.py" \
     "$EXTENSION_DIR/nemo_quick_preview_navigation.py"
 
 VENV_DIR="$LIB_DIR/venv"
-if ! "$VENV_DIR/bin/python" -c 'import pymupdf, rawpy, fontTools, brotli, weasyprint, trimesh, matplotlib' >/dev/null 2>&1; then
+if ! "$VENV_DIR/bin/python" -c 'import pymupdf, rawpy, fontTools, brotli, weasyprint, trimesh, matplotlib, ezdxf, aspose.note, reportlab' >/dev/null 2>&1; then
     if [ ! -x "$VENV_DIR/bin/python" ]; then
         python3 -m venv --system-site-packages "$VENV_DIR"
     fi
     "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --upgrade \
-        'pymupdf==2.2' rawpy fonttools brotli weasyprint trimesh matplotlib
+        'pymupdf==2.2' rawpy fonttools brotli weasyprint trimesh matplotlib \
+        ezdxf 'aspose-note-foss[pdf]'
+fi
+
+LIBREDWG_DIR="$LIB_DIR/libredwg"
+LIBREDWG_VERSION=0.13.4
+if ! command -v dwg2dxf >/dev/null 2>&1 && [ ! -x "$LIBREDWG_DIR/bin/dwg2dxf" ]; then
+    LIBREDWG_DOWNLOAD=$(mktemp -d)
+    (
+        cd "$LIBREDWG_DOWNLOAD"
+        curl -fsSL --retry 3 --max-time 300 \
+            "https://ftp.gnu.org/gnu/libredwg/libredwg-$LIBREDWG_VERSION.tar.xz" \
+            -o libredwg.tar.xz
+        tar -xJf libredwg.tar.xz
+        cd "libredwg-$LIBREDWG_VERSION"
+        ./configure --prefix="$LIBREDWG_DIR" \
+            --disable-bindings --disable-shared --disable-Werror
+        make -j2 WARN_CFLAGS=-Wno-error
+        make install
+    )
+    rm -rf "$LIBREDWG_DOWNLOAD"
 fi
 
 DJVU_DIR="$LIB_DIR/djvulibre"
@@ -40,7 +60,7 @@ SERVICE_TMP="$DBUS_DIR/org.nemo.Preview.service.tmp"
 cat > "$SERVICE_TMP" <<EOF
 [D-BUS Service]
 Name=org.nemo.Preview
-Exec=/usr/bin/env GDK_BACKEND=x11 PATH=$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$DJVU_DIR/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-} $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
+Exec=/usr/bin/env GDK_BACKEND=x11 PATH=$LIBREDWG_DIR/bin:$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$DJVU_DIR/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-} $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
 EOF
 mv "$SERVICE_TMP" "$DBUS_DIR/org.nemo.Preview.service"
 

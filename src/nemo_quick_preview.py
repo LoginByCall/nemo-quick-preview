@@ -28,12 +28,14 @@ from nemo_quick_preview_formats import (
     open_document_renderer,
     convert_to_pdf,
     convert_ai_to_pdf,
+    convert_onenote_to_pdf,
     format_kind,
     list_archive,
     prepare_font,
     read_text,
     register_font,
     render_html_to_pdf,
+    render_dwg_preview,
     render_image_preview,
     render_model_preview,
     render_raw_preview,
@@ -418,6 +420,9 @@ class PreviewWindow(Gtk.Window):
 
     def show_model(self, file):
         self.show_rendered_image(file, render_model_preview, "Загрузка 3D-модели…")
+
+    def show_dwg(self, file):
+        self.show_rendered_image(file, render_dwg_preview, "Загрузка DWG…")
 
     def show_font(self, file):
         path = self.local_path(file)
@@ -1187,6 +1192,8 @@ class PreviewWindow(Gtk.Window):
                 self.show_html(file, mime_type)
             elif kind == "ai":
                 self.show_converted_pdf(file, convert_ai_to_pdf, "Преобразование AI…")
+            elif kind == "onenote":
+                self.show_converted_pdf(file, convert_onenote_to_pdf, "Преобразование OneNote…")
             elif kind == "raw":
                 self.show_raw(file)
             elif kind == "font":
@@ -1195,6 +1202,8 @@ class PreviewWindow(Gtk.Window):
                 self.show_rendered_file(file)
             elif kind == "model":
                 self.show_model(file)
+            elif kind == "dwg":
+                self.show_dwg(file)
             elif kind == "image":
                 self.show_image(file, uri)
             elif kind == "video":
