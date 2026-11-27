@@ -15,9 +15,12 @@ install -m 644 "$PROJECT_DIR/src/nemo_quick_preview_navigation.py" \
     "$EXTENSION_DIR/nemo_quick_preview_navigation.py"
 
 VENV_DIR="$LIB_DIR/venv"
-if ! "$VENV_DIR/bin/python" -c 'import pymupdf' >/dev/null 2>&1; then
-    python3 -m venv --system-site-packages "$VENV_DIR"
-    "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --upgrade 'pymupdf==2.2'
+if ! "$VENV_DIR/bin/python" -c 'import pymupdf, rawpy, fontTools, brotli' >/dev/null 2>&1; then
+    if [ ! -x "$VENV_DIR/bin/python" ]; then
+        python3 -m venv --system-site-packages "$VENV_DIR"
+    fi
+    "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check --upgrade \
+        'pymupdf==2.2' rawpy fonttools brotli
 fi
 
 DJVU_DIR="$LIB_DIR/djvulibre"

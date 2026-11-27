@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import subprocess
 import tempfile
 import zipfile
@@ -14,6 +15,16 @@ try:
     import pymupdf
 except ImportError:
     pymupdf = None
+
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
+
+try:
+    from fontTools.ttLib import TTFont
+except ImportError:
+    TTFont = None
 
 
 MAX_TEXT_BYTES = 1024 * 1024
@@ -35,11 +46,19 @@ class ArchiveEntry:
     is_directory: bool
 
 
+@dataclass(frozen=True)
+class FontData:
+    path: str
+    family: str
+    style: str
+    full_name: str
+
+
 class DocumentRenderer:
     def __init__(self, path: str):
         if pymupdf is None:
             raise RuntimeError(
-                "Для PDF, EPUB, FB2 и DjVu нужен MuPDF. "
+                "Для PDF, EPUB, FB2, MOBI, XPS, CBZ и DjVu нужен MuPDF. "
                 "Переустановите превью через install.sh или установите python3-pymupdf."
             )
         try:
@@ -122,15 +141,17 @@ def open_document_renderer(path: str):
 
 _OFFICE_EXTENSIONS = frozenset({
     ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-    ".odt", ".ods", ".odp", ".odg", ".odf",
+    ".odt", ".ods", ".odp", ".odg", ".odf", ".rtf", ".vsd",
 })
-_EBOOK_EXTENSIONS = frozenset({".epub", ".fb2"})
+_EBOOK_EXTENSIONS = frozenset({".epub", ".fb2", ".mobi", ".xps", ".cbz"})
 _DJVU_EXTENSIONS = frozenset({".djvu", ".djv"})
 _IMAGE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".jpe", ".png", ".gif", ".bmp", ".dib", ".webp",
     ".tif", ".tiff", ".svg", ".svgz", ".ico", ".avif", ".heic",
     ".heif", ".jxl", ".pnm", ".pbm", ".pgm", ".ppm", ".xpm",
 })
+_RAW_EXTENSIONS = frozenset({".cr2", ".nef", ".arw", ".dng"})
+_FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2"})
 _VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".qt", ".wmv",
     ".mpg", ".mpeg", ".mpe", ".mpv", ".m2v", ".ts", ".m2ts", ".mts",
@@ -155,7 +176,8 @@ _TEXT_EXTENSIONS = frozenset({
     ".diff", ".patch", ".tex", ".bib", ".cmake", ".make", ".mk",
     ".dockerfile", ".v", ".vhdl", ".hs", ".erl", ".ex", ".exs", ".clj",
 })
-_ARCHIVE_EXTENSIONS = frozenset({".zip", ".7z", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
+_7Z_EXTENSIONS = frozenset({".7z", ".iso", ".cab", ".rar"})
+_ARCHIVE_EXTENSIONS = _7Z_EXTENSIONS | frozenset({".zip", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
 _TAR_EXTENSIONS = frozenset({".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
 _COMPRESSED_TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")
 
@@ -172,12 +194,22 @@ _OFFICE_MIME_TYPES = frozenset({
     "application/vnd.oasis.opendocument.presentation",
     "application/vnd.oasis.opendocument.graphics",
     "application/vnd.oasis.opendocument.formula",
+    "application/rtf",
+    "text/rtf",
+    "application/vnd.visio",
+    "application/x-visio",
 })
 _EBOOK_MIME_TYPES = frozenset({
     "application/epub+zip",
     "application/x-fictionbook+xml",
     "application/x-fb2+xml",
     "text/fb2+xml",
+    "application/x-mobipocket-ebook",
+    "application/vnd.amazon.mobi8-ebook",
+    "application/oxps",
+    "application/vnd.ms-xpsdocument",
+    "application/vnd.comicbook+zip",
+    "application/x-cbz",
 })
 _DJVU_MIME_TYPES = frozenset({
     "image/vnd.djvu",
@@ -194,6 +226,32 @@ _ARCHIVE_MIME_TYPES = frozenset({
     "application/x-compressed-tar",
     "application/x-bzip-compressed-tar",
     "application/x-xz-compressed-tar",
+    "application/x-iso9660-image",
+    "application/x-iso",
+    "application/vnd.ms-cab-compressed",
+    "application/x-cab",
+    "application/vnd.rar",
+    "application/x-rar",
+    "application/x-rar-compressed",
+    "application/rar",
+})
+_RAW_MIME_TYPES = frozenset({
+    "image/x-canon-cr2",
+    "image/x-nikon-nef",
+    "image/x-sony-arw",
+    "image/x-adobe-dng",
+    "image/dng",
+    "image/x-dng",
+})
+_FONT_MIME_TYPES = frozenset({
+    "font/ttf",
+    "font/otf",
+    "font/woff",
+    "font/woff2",
+    "application/font-woff",
+    "application/font-woff2",
+    "application/x-font-ttf",
+    "application/x-font-otf",
 })
 _TEXT_MIME_TYPES = frozenset({
     "application/json", "application/ld+json", "application/xml",
@@ -223,6 +281,65 @@ def read_text(path: str) -> TextData:
     return TextData(data.decode("utf-8-sig", errors="replace"), truncated)
 
 
+def render_raw_preview(path: str, output_dir: str) -> str:
+    if rawpy is None:
+        raise RuntimeError("Для RAW-изображений нужен пакет rawpy. Переустановите предпросмотр.")
+    output_directory = Path(output_dir)
+    with rawpy.imread(path) as raw:
+        try:
+            thumbnail = raw.extract_thumb()
+        except Exception:
+            output = output_directory / "preview.ppm"
+            data = raw.postprocess()
+        else:
+            if thumbnail.format == rawpy.ThumbFormat.JPEG:
+                output = output_directory / "preview.jpg"
+                output.write_bytes(thumbnail.data)
+                return str(output)
+            output = output_directory / "preview.ppm"
+            data = thumbnail.data
+
+    if data.ndim != 3 or data.shape[2] != 3:
+        raise RuntimeError(f"RAW-декодер вернул неподдерживаемое изображение «{path}»")
+    with output.open("wb") as stream:
+        stream.write(f"P6\n{data.shape[1]} {data.shape[0]}\n255\n".encode("ascii"))
+        stream.write(data.astype("uint8", copy=False).tobytes())
+    return str(output)
+
+
+def prepare_font(path: str, output_dir: str) -> FontData:
+    if TTFont is None:
+        raise RuntimeError("Для просмотра шрифтов нужен пакет fonttools. Переустановите предпросмотр.")
+    font = TTFont(path)
+    try:
+        name_table = font["name"] if "name" in font else None
+        full_name = name_table.getDebugName(4) if name_table is not None else None
+        full_name = full_name or Path(path).stem
+        family = name_table.getDebugName(1) if name_table is not None else None
+        style = name_table.getDebugName(2) if name_table is not None else None
+        output_path = path
+        if font.flavor is not None:
+            if font.flavor not in ("woff", "woff2"):
+                raise RuntimeError(f"Неподдерживаемый вариант шрифта «{path}»")
+            output_path = str(Path(output_dir) / "font.ttf")
+            font.flavor = None
+            font.save(output_path)
+    finally:
+        font.close()
+    return FontData(output_path, family or full_name, style or "Regular", full_name)
+
+
+def register_font(path: str) -> None:
+    fontconfig = ctypes.CDLL("libfontconfig.so.1")
+    fontconfig.FcConfigGetCurrent.argtypes = []
+    fontconfig.FcConfigGetCurrent.restype = ctypes.c_void_p
+    fontconfig.FcConfigAppFontAddFile.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    fontconfig.FcConfigAppFontAddFile.restype = ctypes.c_int
+    config = fontconfig.FcConfigGetCurrent()
+    if not config or not fontconfig.FcConfigAppFontAddFile(config, str(path).encode("utf-8")):
+        raise RuntimeError(f"Fontconfig не смог загрузить шрифт «{path}»")
+
+
 def _is_compressed_tar(name: str) -> bool:
     return name.endswith(_COMPRESSED_TAR_SUFFIXES)
 
@@ -240,6 +357,10 @@ def format_kind(path: str, mime_type: str) -> str:
         return "ebook"
     if suffix in _DJVU_EXTENSIONS:
         return "djvu"
+    if suffix in _RAW_EXTENSIONS:
+        return "raw"
+    if suffix in _FONT_EXTENSIONS:
+        return "font"
 
     if mime == "application/pdf" or suffix == ".pdf":
         return "pdf"
@@ -249,6 +370,10 @@ def format_kind(path: str, mime_type: str) -> str:
         return "office"
     if mime in _EBOOK_MIME_TYPES:
         return "ebook"
+    if mime in _RAW_MIME_TYPES:
+        return "raw"
+    if mime in _FONT_MIME_TYPES:
+        return "font"
     if mime.startswith("image/"):
         return "image"
     if mime.startswith("video/"):
@@ -461,21 +586,82 @@ def _list_7z(path: str) -> list[ArchiveEntry]:
 
     if result.returncode != 0:
         details = _process_output(result)
-        message = f"Не удалось прочитать 7z-архив «{path}»."
+        message = f"Не удалось прочитать архив «{path}»."
+        if Path(path).suffix.lower() == ".rar":
+            message += "\nДля RAR нужен RAR-кодек 7z или программа unrar."
         if details:
             message += f"\n{details}"
         raise RuntimeError(message)
     return _parse_7z_listing(result.stdout)
 
 
+def _list_unrar(path: str) -> list[ArchiveEntry]:
+    try:
+        result = subprocess.run(
+            ["unrar", "lt", "-c-", "-cfg-", "-p-", "--", path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_ARCHIVE_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("Для RAR установите пакет p7zip-rar или unrar.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Чтение RAR-архива «{path}» превысило {_ARCHIVE_TIMEOUT} секунд.") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось запустить unrar для «{path}»: {exc}") from exc
+    if result.returncode != 0:
+        details = _process_output(result)
+        raise RuntimeError(f"Не удалось прочитать RAR-архив «{path}».\n{details}")
+
+    entries = []
+    current = None
+    for line in result.stdout.splitlines():
+        key, separator, value = line.strip().partition(": ")
+        if not separator:
+            continue
+        if key == "Name":
+            if current is not None:
+                entries.append(ArchiveEntry(**current))
+            current = {"name": value, "size": None, "modified": "", "is_directory": False}
+        elif current is not None and key == "Type":
+            current["is_directory"] = value == "Directory"
+        elif current is not None and key == "Size":
+            try:
+                current["size"] = int(value)
+            except ValueError:
+                pass
+        elif current is not None and key == "mtime":
+            current["modified"] = value
+    if current is not None:
+        entries.append(ArchiveEntry(**current))
+    return entries
+
+
+def _list_rar(path: str) -> list[ArchiveEntry]:
+    try:
+        return _list_7z(path)
+    except RuntimeError as error_7z:
+        try:
+            return _list_unrar(path)
+        except RuntimeError as error_unrar:
+            raise RuntimeError(f"{error_7z}\n{error_unrar}") from error_unrar
+
+
 def list_archive(path: str) -> list[ArchiveEntry]:
     """List archive metadata without extracting any members."""
     name = Path(path).name.lower()
     suffix = Path(name).suffix
-    if suffix == ".7z":
+    if suffix == ".rar":
+        return _list_rar(path)
+    if suffix in _7Z_EXTENSIONS:
         return _list_7z(path)
     if suffix == ".zip":
         return _list_zip(path)
     if suffix in _TAR_EXTENSIONS or _is_compressed_tar(name):
         return _list_tar(path)
-    raise RuntimeError(f"Неподдерживаемый формат архива «{path}». Поддерживаются ZIP, TAR и 7z.")
+    raise RuntimeError(
+        f"Неподдерживаемый формат архива «{path}». Поддерживаются ZIP, TAR, 7z, RAR, ISO и CAB."
+    )

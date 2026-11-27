@@ -3,11 +3,13 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import signal
 import sys
 import tempfile
 import threading
+import time
 
 import gi
 
@@ -18,7 +20,8 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gst", "1.0")
 gi.require_version("GstPbutils", "1.0")
 gi.require_version("GtkSource", "4")
-from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gst, GstPbutils, Gtk, GtkSource
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gst, GstPbutils, Gtk, GtkSource, Pango
 
 from nemo_quick_preview_formats import (
     MAX_TEXT_BYTES,
@@ -26,7 +29,10 @@ from nemo_quick_preview_formats import (
     convert_to_pdf,
     format_kind,
     list_archive,
+    prepare_font,
     read_text,
+    register_font,
+    render_raw_preview,
 )
 
 Gdk.set_allowed_backends("x11,wayland")
@@ -64,6 +70,16 @@ class PreviewWindow(Gtk.Window):
         self.audio_position_timeout_id = 0
         self.audio_duration = Gst.CLOCK_TIME_NONE
         self.audio_ended = False
+        self.media_sidecar_path = None
+        self.media_content_hash = None
+        self.media_position = 0.0
+        self.media_user_interacted = False
+        self.media_restore_attempts = 0
+        self.media_last_save_time = 0.0
+        self.media_seek_timeout_id = 0
+        self.media_seek_stop_timeout_id = 0
+        self.media_seek_direction = 0
+        self.media_seek_step = 1.0
         self.image_pixbuf = None
         self.pdf_path = None
         self.pdf_page_count = 0
@@ -71,6 +87,7 @@ class PreviewWindow(Gtk.Window):
         self.pdf_sidecar_path = None
         self.pdf_content_hash = None
         self.pdf_temp_dir = None
+        self.font_temp_dir = None
         self.pdf_drawing_area = None
         self.pdf_render_lock = threading.Lock()
         self.file_title = "Nemo Preview"
@@ -245,6 +262,11 @@ class PreviewWindow(Gtk.Window):
         return False
 
     def stop_playback(self):
+        self.stop_media_seek()
+        try:
+            self.save_media_position()
+        except OSError as error:
+            print(f"Не удалось сохранить позицию медиа: {error}", file=sys.stderr)
         if self.playbin is not None:
             self.playbin.set_state(Gst.State.NULL)
             self.playbin = None
@@ -259,6 +281,14 @@ class PreviewWindow(Gtk.Window):
         self.audio_time_label = None
         self.audio_duration = Gst.CLOCK_TIME_NONE
         self.audio_ended = False
+        self.media_sidecar_path = None
+        self.media_content_hash = None
+        self.media_position = 0.0
+        self.media_user_interacted = False
+        self.media_restore_attempts = 0
+        self.media_last_save_time = 0.0
+        self.media_seek_direction = 0
+        self.media_seek_step = 1.0
 
     def clear_pdf(self):
         self.pdf_path = None
@@ -271,9 +301,15 @@ class PreviewWindow(Gtk.Window):
             self.pdf_temp_dir.cleanup()
             self.pdf_temp_dir = None
 
+    def clear_font(self):
+        if self.font_temp_dir is not None:
+            self.font_temp_dir.cleanup()
+            self.font_temp_dir = None
+
     def replace_content(self, widget):
         self.stop_playback()
         self.clear_pdf()
+        self.clear_font()
         self.image_pixbuf = None
         for child in self.content.get_children():
             self.content.remove(child)
@@ -304,13 +340,7 @@ class PreviewWindow(Gtk.Window):
         cairo_context.paint()
         return False
 
-    def show_image(self, file, uri):
-        stream = file.read(None)
-        try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
-        finally:
-            stream.close(None)
-
+    def display_image(self, pixbuf):
         image = Gtk.DrawingArea()
         image.set_size_request(1, 1)
         self.replace_content(image)
@@ -327,6 +357,98 @@ class PreviewWindow(Gtk.Window):
             max(240, int(pixbuf.get_width() * scale)),
             max(160, int(pixbuf.get_height() * scale)),
         )
+
+    def show_image(self, file, uri):
+        stream = file.read(None)
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+        finally:
+            stream.close(None)
+        self.display_image(pixbuf)
+
+    def show_raw(self, file):
+        path = self.local_path(file)
+        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-raw-")
+        generation = self.preview_generation
+        self.show_message("Загрузка RAW…")
+        try:
+            threading.Thread(
+                target=self.load_raw_worker,
+                args=(path, temp_dir, generation),
+                daemon=True,
+            ).start()
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    def load_raw_worker(self, path, temp_dir, generation):
+        try:
+            image_path = render_raw_preview(path, temp_dir.name)
+        except Exception as error:
+            GLib.idle_add(self.finish_raw_load, temp_dir, generation, None, str(error))
+        else:
+            GLib.idle_add(self.finish_raw_load, temp_dir, generation, image_path, None)
+
+    def finish_raw_load(self, temp_dir, generation, image_path, error_message):
+        try:
+            if self.preview_is_stale(generation):
+                return False
+            if error_message is not None:
+                self.show_message(f"Не удалось открыть RAW:\n{error_message}")
+                return False
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(image_path)
+            except Exception as error:
+                self.show_message(f"Не удалось открыть RAW:\n{error}")
+            else:
+                self.display_image(pixbuf)
+        finally:
+            temp_dir.cleanup()
+        return False
+
+    def show_font(self, file):
+        path = self.local_path(file)
+        self.show_message("Загрузка шрифта…")
+        temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-font-")
+        try:
+            font = prepare_font(path, temp_dir.name)
+            register_font(font.path)
+        except Exception as error:
+            temp_dir.cleanup()
+            self.show_message(f"Не удалось открыть шрифт:\n{error}")
+            return
+
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=24, spacing=18)
+        title = Gtk.Label(label=f"{font.full_name}\n{font.family} — {font.style}", xalign=0)
+        title.set_selectable(True)
+        container.pack_start(title, False, False, 0)
+        samples = (
+            (
+                "Съешь ещё этих мягких французских булок, да выпей чаю.\n"
+                "The quick brown fox jumps over the lazy dog.",
+                26,
+            ),
+            (
+                "Аа Бб Вв Гг Дд Ее Ёё Жж Зз Ии Йй Кк Лл Мм\n"
+                "Aa Bb Cc Dd Ee Ff Gg Hh Ii Jj Kk Ll Mm\n"
+                "0123456789 !?.,:;()[]{} +-–—=*/\\@#$%&",
+                18,
+            ),
+        )
+        for text, size in samples:
+            label = Gtk.Label(label=text, wrap=True, xalign=0)
+            label.set_selectable(True)
+            description = Pango.FontDescription.from_string(f"{font.family} {font.style}")
+            description.set_size(size * Pango.SCALE)
+            label.override_font(description)
+            container.pack_start(label, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.add(container)
+        self.replace_content(scrolled)
+        self.font_temp_dir = temp_dir
+        self.present_preview(800, 600)
 
     def show_text(self, file, mime_type):
         path = self.local_path(file)
@@ -427,7 +549,7 @@ class PreviewWindow(Gtk.Window):
         output = self.render_pdf_page_file(path, temp_dir, page_index)
         return GdkPixbuf.Pixbuf.new_from_file(str(output))
 
-    def load_pdf_position(self, source_path):
+    def load_sidecar(self, source_path):
         digest = hashlib.sha256()
         with open(source_path, "rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -440,27 +562,46 @@ class PreviewWindow(Gtk.Window):
                 raise ValueError("Неподдерживаемый формат sidecar-файла")
             if data.get("hash") != f"sha256:{content_hash}":
                 raise ValueError("Хэш исходного файла не совпадает")
-            page = data["page"]
-            if type(page) is not int or page < 1:
-                raise ValueError("Некорректный номер страницы")
         except FileNotFoundError:
-            return sidecar_path, content_hash, 0
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
-            print(f"Не удалось загрузить позицию чтения: {error}", file=sys.stderr)
+            data = {}
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            print(f"Не удалось загрузить sidecar: {error}", file=sys.stderr)
+            data = {}
+        return sidecar_path, content_hash, data
+
+    def save_sidecar(self, sidecar_path, content_hash, values):
+        temporary = sidecar_path.with_name(sidecar_path.name + ".tmp")
+        data = {"version": 1, "hash": f"sha256:{content_hash}"}
+        data.update(values)
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        temporary.replace(sidecar_path)
+
+    def load_pdf_position(self, source_path):
+        sidecar_path, content_hash, data = self.load_sidecar(source_path)
+        page = data.get("page", 1)
+        if type(page) is not int or page < 1:
+            print("Не удалось загрузить позицию чтения: некорректный номер страницы", file=sys.stderr)
             return sidecar_path, content_hash, 0
         return sidecar_path, content_hash, page - 1
 
     def save_pdf_position(self):
-        temporary = self.pdf_sidecar_path.with_name(self.pdf_sidecar_path.name + ".tmp")
-        temporary.write_text(
-            json.dumps({
-                "version": 1,
-                "hash": f"sha256:{self.pdf_content_hash}",
-                "page": self.pdf_page_index + 1,
-            }),
-            encoding="utf-8",
+        self.save_sidecar(
+            self.pdf_sidecar_path,
+            self.pdf_content_hash,
+            {"page": self.pdf_page_index + 1},
         )
-        temporary.replace(self.pdf_sidecar_path)
+
+    def load_media_position(self, source_path):
+        sidecar_path, content_hash, data = self.load_sidecar(source_path)
+        position = data.get("position", 0.0)
+        if (
+            type(position) not in (int, float)
+            or not math.isfinite(position)
+            or position < 0
+        ):
+            print("Не удалось загрузить позицию медиа: некорректное время", file=sys.stderr)
+            position = 0.0
+        return sidecar_path, content_hash, float(position)
 
     def change_pdf_page(self, direction):
         if self.pdf_path is None:
@@ -616,14 +757,188 @@ class PreviewWindow(Gtk.Window):
             self.show_message(f"Не удалось преобразовать документ:\n{message}")
         return False
 
+    def setup_media(self, uri):
+        path = Gio.File.new_for_uri(uri).get_path()
+        if path is not None:
+            try:
+                threading.Thread(
+                    target=self.load_media_position_worker,
+                    args=(path, self.preview_generation),
+                    daemon=True,
+                ).start()
+            except Exception as error:
+                print(f"Не удалось запустить загрузку позиции медиа: {error}", file=sys.stderr)
+        self.audio_position_timeout_id = GLib.timeout_add(250, self.update_audio_position)
+
+    def load_media_position_worker(self, path, generation):
+        try:
+            result = self.load_media_position(path)
+            error_message = None
+        except Exception as error:
+            result = (None, None, 0.0)
+            error_message = str(error)
+        GLib.idle_add(self.finish_media_position, generation, *result, error_message)
+
+    def finish_media_position(
+        self, generation, sidecar_path, content_hash, position, error_message
+    ):
+        if self.preview_is_stale(generation):
+            return False
+        if error_message is not None:
+            print(f"Не удалось загрузить позицию медиа: {error_message}", file=sys.stderr)
+            return False
+        self.media_sidecar_path = sidecar_path
+        self.media_content_hash = content_hash
+        self.media_last_save_time = time.monotonic()
+        if not self.media_user_interacted and position > 0:
+            self.media_restore_attempts = 0
+            GLib.timeout_add(250, self.restore_media_position, generation, position)
+        return False
+
+    def restore_media_position(self, generation, position):
+        if (
+            self.preview_is_stale(generation)
+            or self.media_user_interacted
+            or self.playbin is None
+        ):
+            return False
+        if self.seek_media(position, user=False):
+            return False
+        self.media_restore_attempts += 1
+        return self.media_restore_attempts < 20
+
+    def save_media_position(self, position=None):
+        if self.media_sidecar_path is None:
+            return
+        if self.audio_ended:
+            position = 0.0
+        elif position is None:
+            position = self.media_position
+            if self.playbin is not None:
+                success, value = self.playbin.query_position(Gst.Format.TIME)
+                if success:
+                    position = value / Gst.SECOND
+        self.media_position = max(0.0, position or 0.0)
+        self.save_sidecar(
+            self.media_sidecar_path,
+            self.media_content_hash,
+            {"position": round(self.media_position, 3)},
+        )
+        self.media_last_save_time = time.monotonic()
+
+    def seek_media(self, seconds, user=True):
+        if self.playbin is None:
+            return False
+        success, duration = self.playbin.query_duration(Gst.Format.TIME)
+        if success and duration > 0:
+            seconds = min(seconds, duration / Gst.SECOND)
+        seconds = max(0.0, seconds)
+        if user:
+            self.media_user_interacted = True
+        if not self.playbin.seek_simple(
+            Gst.Format.TIME,
+            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            int(seconds * Gst.SECOND),
+        ):
+            return False
+        self.media_position = seconds
+        self.audio_ended = False
+        if self.audio_scale is not None:
+            self.audio_scale.set_value(seconds)
+        self.update_audio_time(seconds)
+        if self.audio_play_button is not None:
+            state = self.playbin.get_state(0)[1]
+            self.audio_play_button.set_label(
+                "Пауза" if state == Gst.State.PLAYING else "Продолжить"
+            )
+        return True
+
+    def seek_media_by(self, offset):
+        position = self.media_position
+        if self.playbin is not None:
+            success, value = self.playbin.query_position(Gst.Format.TIME)
+            if success:
+                position = value / Gst.SECOND
+        return self.seek_media(position + offset)
+
+    def start_media_seek(self, direction):
+        if self.media_seek_stop_timeout_id:
+            GLib.Source.remove(self.media_seek_stop_timeout_id)
+            self.media_seek_stop_timeout_id = 0
+        if self.playbin is None or self.media_seek_timeout_id:
+            return
+        self.media_user_interacted = True
+        self.media_seek_direction = direction
+        self.media_seek_step = 1.0
+        self.seek_media_by(direction * self.media_seek_step)
+        self.media_seek_timeout_id = GLib.timeout_add(250, self.continue_media_seek)
+
+    def continue_media_seek(self):
+        if self.playbin is None or not self.media_seek_direction:
+            self.media_seek_timeout_id = 0
+            return False
+        self.media_seek_step = min(30.0, self.media_seek_step * 1.2)
+        self.seek_media_by(self.media_seek_direction * self.media_seek_step)
+        return True
+
+    def finish_media_seek_stop(self):
+        self.media_seek_stop_timeout_id = 0
+        self.stop_media_seek()
+        return False
+
+    def stop_media_seek(self):
+        if self.media_seek_stop_timeout_id:
+            GLib.Source.remove(self.media_seek_stop_timeout_id)
+            self.media_seek_stop_timeout_id = 0
+        was_seeking = bool(self.media_seek_timeout_id)
+        if self.media_seek_timeout_id:
+            GLib.Source.remove(self.media_seek_timeout_id)
+            self.media_seek_timeout_id = 0
+        self.media_seek_direction = 0
+        self.media_seek_step = 1.0
+        if was_seeking and self.playbin is not None:
+            try:
+                self.save_media_position()
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка сохранения позиции: {error}")
+
+    def toggle_media(self, button=None):
+        if self.playbin is None:
+            return
+        self.stop_media_seek()
+        self.media_user_interacted = True
+        if self.audio_ended:
+            self.seek_media(0.0)
+            self.playbin.set_state(Gst.State.PLAYING)
+        else:
+            state = self.playbin.get_state(0)[1]
+            if state == Gst.State.PLAYING:
+                self.playbin.set_state(Gst.State.PAUSED)
+            else:
+                self.playbin.set_state(Gst.State.PLAYING)
+        if self.audio_play_button is not None:
+            state = self.playbin.get_state(0)[1]
+            self.audio_play_button.set_label(
+                "Пауза" if state == Gst.State.PLAYING else "Продолжить"
+            )
+        try:
+            self.save_media_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения позиции: {error}")
+
     def on_bus_message(self, bus, message):
         if message.type == Gst.MessageType.ERROR:
             error, _ = message.parse_error()
             GLib.idle_add(self.show_message, f"Не удалось воспроизвести медиафайл:\n{error.message}")
             return False
-        if message.type == Gst.MessageType.EOS and self.audio_play_button is not None:
+        if message.type == Gst.MessageType.EOS:
             self.audio_ended = True
-            self.audio_play_button.set_label("Слушать заново")
+            if self.audio_play_button is not None:
+                self.audio_play_button.set_label("Слушать заново")
+            try:
+                self.save_media_position()
+            except OSError as error:
+                print(f"Не удалось сохранить позицию медиа: {error}", file=sys.stderr)
         return True
 
     @staticmethod
@@ -651,57 +966,41 @@ class PreviewWindow(Gtk.Window):
         )
 
     def update_audio_position(self):
-        if self.playbin is None or self.audio_scale is None:
+        if self.playbin is None:
             self.audio_position_timeout_id = 0
             return False
         if self.audio_duration == Gst.CLOCK_TIME_NONE:
             success, duration = self.playbin.query_duration(Gst.Format.TIME)
             if success and duration > 0:
                 self.audio_duration = duration
-                self.audio_scale.set_range(0, duration / Gst.SECOND)
-                self.audio_scale.set_sensitive(True)
+                if self.audio_scale is not None:
+                    self.audio_scale.set_range(0, duration / Gst.SECOND)
+                    self.audio_scale.set_sensitive(True)
         success, position = self.playbin.query_position(Gst.Format.TIME)
         if success:
-            self.audio_scale.set_value(position / Gst.SECOND)
-            self.update_audio_time(position / Gst.SECOND)
+            seconds = position / Gst.SECOND
+            if not self.audio_ended:
+                self.media_position = seconds
+            if self.audio_scale is not None:
+                self.audio_scale.set_value(seconds)
+            self.update_audio_time(seconds)
+        if (
+            self.media_sidecar_path is not None
+            and time.monotonic() - self.media_last_save_time >= 5
+        ):
+            try:
+                self.save_media_position()
+            except OSError as error:
+                print(f"Не удалось сохранить позицию медиа: {error}", file=sys.stderr)
         return True
 
     def seek_audio(self, scale, scroll_type, value):
-        if self.playbin is None:
-            return False
-        value = max(scale.get_adjustment().get_lower(), min(value, scale.get_adjustment().get_upper()))
-        self.playbin.seek_simple(
-            Gst.Format.TIME,
-            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-            int(value * Gst.SECOND),
-        )
-        if self.audio_ended and self.audio_play_button is not None:
-            state = self.playbin.get_state(Gst.SECOND)[1]
-            self.audio_play_button.set_label(
-                "Пауза" if state == Gst.State.PLAYING else "Продолжить"
-            )
-        self.audio_ended = False
-        self.update_audio_time(value)
+        if self.seek_media(value):
+            try:
+                self.save_media_position(value)
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка сохранения позиции: {error}")
         return False
-
-    def toggle_audio(self, button):
-        if self.playbin is None:
-            return
-        if self.audio_ended:
-            self.playbin.seek_simple(
-                Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
-            )
-            self.audio_ended = False
-            self.playbin.set_state(Gst.State.PLAYING)
-            button.set_label("Пауза")
-            return
-        _result, state, _pending = self.playbin.get_state(Gst.SECOND)
-        if state == Gst.State.PLAYING:
-            self.playbin.set_state(Gst.State.PAUSED)
-            button.set_label("Продолжить")
-        else:
-            self.playbin.set_state(Gst.State.PLAYING)
-            button.set_label("Пауза")
 
     @staticmethod
     def discover_audio(uri):
@@ -762,7 +1061,7 @@ class PreviewWindow(Gtk.Window):
 
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         play_button = Gtk.Button(label="Пауза")
-        play_button.connect("clicked", self.toggle_audio)
+        play_button.connect("clicked", self.toggle_media)
         controls.pack_start(play_button, False, False, 0)
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
         scale.set_draw_value(False)
@@ -793,7 +1092,7 @@ class PreviewWindow(Gtk.Window):
             scale.set_sensitive(False)
         bus = playbin.get_bus()
         self.bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self.on_bus_message)
-        self.audio_position_timeout_id = GLib.timeout_add(250, self.update_audio_position)
+        self.setup_media(uri)
         self.present_preview(700, 560 if cover is not None else 240)
         playbin.set_state(Gst.State.PLAYING)
 
@@ -810,6 +1109,7 @@ class PreviewWindow(Gtk.Window):
         self.playbin = playbin
         bus = playbin.get_bus()
         self.bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self.on_bus_message)
+        self.setup_media(uri)
 
         screen_width, screen_height = self.monitor_size()
         self.present_preview(
@@ -835,6 +1135,10 @@ class PreviewWindow(Gtk.Window):
             kind = format_kind(file.get_basename() or "", mime_type)
             if kind in ("pdf", "ebook", "djvu"):
                 self.show_pdf(file)
+            elif kind == "raw":
+                self.show_raw(file)
+            elif kind == "font":
+                self.show_font(file)
             elif kind == "image":
                 self.show_image(file, uri)
             elif kind == "video":
@@ -851,6 +1155,18 @@ class PreviewWindow(Gtk.Window):
                 self.show_message(f"Предпросмотр не поддерживается:\n{self.get_title()}\n{mime_type}")
         except Exception as error:
             self.show_message(f"Не удалось открыть предпросмотр:\n{error}")
+
+    def open_current_file(self):
+        if not self.current_uri:
+            return
+        try:
+            launched = Gio.AppInfo.launch_default_for_uri(self.current_uri, None)
+            if not launched:
+                raise RuntimeError("Приложение по умолчанию не найдено")
+        except Exception as error:
+            self.show_message(f"Не удалось открыть файл в приложении по умолчанию:\n{error}")
+            return
+        self.close_preview()
 
     def trash_current_file(self):
         if not self.current_uri:
@@ -869,6 +1185,7 @@ class PreviewWindow(Gtk.Window):
             self.focus_source_id = 0
         self.stop_playback()
         self.clear_pdf()
+        self.clear_font()
         self.image_pixbuf = None
         self.current_uri = None
         if self.title_timeout_id:
@@ -910,8 +1227,21 @@ class PreviewWindow(Gtk.Window):
         ):
             self.change_pdf_page(-1 if event.keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up) else 1)
             return True
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.open_current_file()
+            return True
         if event.keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
             self.trash_current_file()
+            return True
+        if event.keyval == Gdk.KEY_space and self.playbin is not None:
+            self.toggle_media()
+            return True
+        if (
+            shift_pressed
+            and self.playbin is not None
+            and event.keyval in (Gdk.KEY_Left, Gdk.KEY_Right)
+        ):
+            self.start_media_seek(-1 if event.keyval == Gdk.KEY_Left else 1)
             return True
         if event.keyval in (Gdk.KEY_Escape, Gdk.KEY_space):
             self.close_preview()
@@ -925,10 +1255,18 @@ class PreviewWindow(Gtk.Window):
     def on_key_release(self, widget, event):
         if event.hardware_keycode in (37, 105):
             self.control_key_pressed = False
+        if event.keyval in (Gdk.KEY_Left, Gdk.KEY_Right) and self.media_seek_timeout_id:
+            if self.media_seek_stop_timeout_id:
+                GLib.Source.remove(self.media_seek_stop_timeout_id)
+            self.media_seek_stop_timeout_id = GLib.timeout_add(
+                60, self.finish_media_seek_stop
+            )
+            return True
         return False
 
     def on_focus_out(self, widget, event):
         self.control_key_pressed = False
+        self.stop_media_seek()
         return False
 
     def on_delete(self, widget, event):
