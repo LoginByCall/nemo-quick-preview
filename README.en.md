@@ -1,0 +1,162 @@
+# Nemo Quick Preview
+
+**Languages:** [Русский](README.md) | English | [Français](README.fr.md) | [Italiano](README.it.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [Deutsch](README.de.md)
+
+A user preview of images, videos, documents, e-books, audio and archives for Nemo. It works through Nemo's stock D-Bus contract and the `nemo-python` extension; the system Nemo is not modified.
+
+## Controls
+
+| Action | Key |
+|---|---|
+| Open a preview of the selected file / close the current one | `Space` |
+| Audio/video: play / pause | `Space` |
+| Audio/video: seek with acceleration while held | `Shift+←` / `Shift+→` |
+| Open the current file in the system default application and close the preview | `Enter` |
+| Close the preview | `Esc` |
+| Move the current file to the trash and close the preview | `Delete` |
+| Icon view: spatial navigation across icons | `←` `→` `↑` `↓` |
+| List view: previous / next row | `↑` / `↓` |
+| List view: collapse / expand a folder | `←` / `→` |
+| PDF and convertible documents: previous / next page | `PageUp` / `PageDown` or `Shift+↑` / `Shift+↓` |
+| Graphics: zoom out / in; text: decrease / increase font size | `Ctrl+-` / `Ctrl+=` |
+| Document: continuous vertical strip / page-by-page mode | `Ctrl+Shift+S` |
+| Remove the saved settings of the current file and restore the defaults | `Ctrl+Shift+D` |
+| Audio: pause / resume, seek | Button and slider in the window |
+| Enable or disable remembering the window position and size | `Ctrl+Shift+L` |
+
+The window is resized by dragging its frame as usual. The image scales together with the window while keeping its aspect ratio; video is scaled by `gtksink`. Zoomed-in graphics can be scrolled with the mouse wheel or a two-finger trackpad gesture and panned by dragging with the left button held. `Ctrl+Shift+S` merges the document's pages into a continuous vertical strip with the same scrolling; when returning to page-by-page mode, the current page is preserved. PDF, EPUB, FB2 and DjVu are rendered page by page through MuPDF with a cache of open pages; pages are scaled to the window size. In EPUB, FB2 and MOBI, `Ctrl+-` / `Ctrl+=` changes exactly the font size and re-paginates the text; in other documents it changes the graphical zoom. The current page number is shown in the title bar.
+
+When remembering is enabled, the current geometry is saved to `~/.config/nemo-quick-preview/geometry.json`. Subsequent moves and resizes of the pinned window are saved automatically. If the window is snapped to an edge or corner through the system Window Resize, the actual snapped area is preserved for the following opens. The geometry is applied to subsequent files and to new runs of the service. Pressing `Ctrl+Shift+L` again disables the mode and deletes the file. The toggle status is shown in the window title.
+
+For PDF, EPUB, FB2, MOBI, XPS, CBZ, DjVu and convertible documents, the current page and zoom are saved automatically. A `sha256-<хэш содержимого>.spt` file (the placeholder in the name means "content hash") is created next to the source file with the SHA-256 hash, the `page` number and the `zoom` factor, so the position does not depend on the document name and is restored after renaming. For images, RAW, 3D models, DWG, text files, archives and fonts, the same sidecar file stores the `zoom` factor. For office documents, the source file is hashed, not the temporary PDF. If the directory is read-only, the preview keeps working and a save error is shown in the title bar.
+
+For audio and video, the current playback position is saved in the same `sha256-<хэш содержимого>.spt` format next to the file, but in the `position` field, in seconds. It is written periodically, on pause, on seek and on closing the preview. After playback has fully finished, the saved position is reset to the beginning.
+
+`Delete` moves the file to the system trash via `Gio.File.trash()` without an additional confirmation. Restoring is done with the OS's standard tools. If the trash is not available on the current file system, an error is displayed.
+
+## Supported formats
+
+- Images and video; RAW CR2/NEF/ARW/DNG are decoded via LibRaw/rawpy. PSD/XCF are converted via ImageMagick, AI via MuPDF or Ghostscript.
+- STL and OBJ: offscreen rendering of 3D geometry via trimesh and Matplotlib.
+- DWG: conversion via LibreDWG to DXF and rendering via ezdxf with automatic scaling.
+- OneNote `.one`: local conversion to PDF via Aspose.Note FOSS, without Microsoft Office and without network requests.
+- HTML: static rendering via WeasyPrint without JavaScript and network resources; a text fallback is available on error.
+- TTF, OTF, WOFF and WOFF2 fonts: name, style, text samples and glyphs.
+- Text, Markdown and source code: at most 1 MiB is loaded, syntax is highlighted via GtkSourceView. When the limit is exceeded, a warning is shown at the bottom of the window.
+- DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF and VSD: LibreOffice converts the document to a temporary PDF.
+- PDF, EPUB, FB2, DRM-free MOBI, XPS and CBZ: rendered directly via MuPDF; DjVu is rendered page by page via DjVuLibre and MuPDF.
+- Audio: cover art, title, artist, album, duration, pause and seek via GStreamer.
+- ZIP, TAR (including compressed variants), 7z, RAR, ISO and CAB: item name, size and date without unpacking the archive.
+
+Conversion and PDF rendering are performed in a temporary directory that is deleted when the file changes or the preview closes. Documents and archives require local files.
+
+## Dependencies
+
+- Nemo with `nemo-python`.
+- Python 3, PyGObject and `python3-venv`.
+- GTK 3, GtkSourceView 4, GdkPixbuf, ATK.
+- GStreamer with `playbin`, `gtksink`, `GstPbutils` and codecs for the required formats.
+- MuPDF 2.2 for PDF, EPUB, FB2, MOBI, XPS and CBZ; the installer creates an isolated `venv` and installs it via pip.
+- DjVuLibre for DjVu; if the system `ddjvu` is absent, the installer unpacks Ubuntu packages into a user directory without `sudo`.
+- LibreOffice for office documents, ODF, RTF and VSD.
+- `rawpy`/LibRaw for RAW CR2, NEF, ARW and DNG.
+- FontTools and Brotli for fonts; WOFF/WOFF2 are converted to a temporary TTF, and Fontconfig registers the font for Pango.
+- WeasyPrint for the static HTML renderer.
+- ImageMagick for PSD/XCF and Ghostscript for PostScript variants of AI.
+- trimesh, NumPy and Matplotlib for the offscreen STL/OBJ renderer.
+- LibreDWG and ezdxf for DWG; if the system `dwg2dxf` is absent, the installer builds LibreDWG in a user directory, which requires GCC, Make and curl.
+- Aspose.Note FOSS and ReportLab for the local OneNote to PDF conversion.
+- `p7zip-full` for 7z, ISO and CAB; ZIP and TAR are read with Python's own tools. RAR requires `p7zip-rar` or `unrar`.
+
+For Ubuntu:
+
+```bash
+sudo apt install \
+  nemo nemo-python python3-gi python3-venv \
+  gir1.2-atk-1.0 gir1.2-gdk-pixbuf-2.0 \
+  gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
+  gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  libreoffice p7zip-full unrar imagemagick ghostscript \
+  build-essential curl
+```
+
+The stock `nemo-preview` package is not required. The user D-Bus service takes priority over the identically named system service.
+
+## Installation
+
+```bash
+git clone https://github.com/LoginByCall/nemo-quick-preview.git
+cd nemo-quick-preview
+./install.sh
+nemo -q
+nemo
+```
+
+`sudo` is not needed. The installer copies files into user directories, registers the D-Bus service and stops the old preview process. The first installation requires network access and Ubuntu package metadata: Python dependencies are installed via pip into an isolated `venv`, a local LibreDWG is built if the system `dwg2dxf` is absent, and if the system `ddjvu` is absent, the DjVuLibre packages are downloaded via `apt download` and unpacked into a user directory. Restarting Nemo is required to load the navigation extension.
+
+## Project structure
+
+```text
+Nemo-preview/
+├── install.sh
+├── README.md
+└── src/
+    ├── nemo_quick_preview.py
+    ├── nemo_quick_preview_formats.py
+    └── nemo_quick_preview_navigation.py
+```
+
+| File | Purpose | Installed to |
+|---|---|---|
+| `src/nemo_quick_preview.py` | GTK window, multimedia, PDF, documents, text, archives, keys, geometry | `~/.local/lib/nemo-quick-preview/` |
+| `src/nemo_quick_preview_formats.py` | Format detection, limited text reading, conversion, archive metadata | `~/.local/lib/nemo-quick-preview/` |
+| `src/nemo_quick_preview_navigation.py` | Navigation through the active Nemo view | `~/.local/share/nemo-python/extensions/` |
+| D-Bus service created by the installer | Autostart of the preview on Nemo's request | `~/.local/share/dbus-1/services/org.nemo.Preview.service` |
+
+## Architecture
+
+- `org.nemo.Preview`, `/org/nemo/Preview`: Nemo's stock interface with the `ShowFile(uri, xid, closeIfAlreadyShown)` and `Close()` methods. The XID of the source window is used to navigate in the correct Nemo window.
+- `org.nemo.Preview.Navigation`, `/org/nemo/Preview/Navigation`: the project's internal interface for remembering the active window and passing navigation commands.
+- List view uses the actual `GtkTreeModel`, so the current sort criterion and reverse order are preserved.
+- Icon/compact view receives the arrow directly through `NemoIconContainer`; the selected URI is matched to an accessibility element.
+- MuPDF opens PDF, EPUB, FB2, MOBI, XPS and CBZ directly. DjVuLibre extracts only the requested DjVu page into a single-page PDF, which MuPDF then renders; the temporary PDF is deleted immediately after the page is rendered, and the whole book is never converted. The first or saved page is rendered in a background thread at a size of up to 2000 px. The remaining pages are rendered only when opened and are kept in a temporary PNG cache until the file changes or the preview closes.
+- Office documents, ODF, RTF and VSD are converted by LibreOffice to PDF in an isolated temporary directory, after which the same MuPDF renderer is used. The conversion runs in a background thread; the result is discarded if the user has already selected a different file or closed the preview.
+- GtkSourceView selects the language by the file's name and MIME type. The text backend reads at most 1 MiB plus one byte to detect truncation.
+- Audio uses `GstPbutils.Discoverer` for tags and cover art, and `playbin` for playback and seeking. Audio and video share the same Space play/pause, the accelerating Shift+arrow seek and a SHA-256 sidecar with the position in seconds.
+- RAW is decoded in a background thread via rawpy: first the embedded JPEG/bitmap is extracted, and if it is absent, a full decode is performed. The result is shown by the shared image renderer.
+- TTF/OTF are registered in Fontconfig directly; WOFF/WOFF2 are first converted by FontTools to a temporary TTF. Text samples are rendered through Pango.
+- HTML is rendered by WeasyPrint in a background thread. JavaScript is not executed, and HTTP/HTTPS/FTP resources are blocked; on error the previous text preview is opened. PDF-compatible AI is opened by MuPDF, and PostScript AI is converted by Ghostscript. PSD/XCF and STL/OBJ are rendered to temporary PNG via ImageMagick and Matplotlib Agg respectively.
+- OneNote is converted by Aspose.Note FOSS to a temporary PDF and uses the shared page-by-page renderer with position saving. DWG is converted to DXF by LibreDWG in a background thread and rendered by ezdxf via Matplotlib Agg with automatic modelspace scaling.
+- ZIP/TAR are read via `zipfile`/`tarfile`, 7z/ISO/CAB via `7z l -slt`, and RAR via 7z with a fallback to `unrar lt`; item contents are not extracted.
+- The service is started with `GDK_BACKEND=x11`. This is necessary to preserve the absolute window position: Wayland does not provide an application with such an ability. A working XWayland is required.
+
+## Limitations
+
+- The text preview is limited to 1 MiB; Markdown and source code are shown as text with highlighting, not as a rendered HTML page.
+- EPUB and FB2 are shown with MuPDF's page layout; it may differ from the layout of a dedicated e-book reader.
+- OneNote is shown through the PDF export of Aspose.Note FOSS; the placement of elements may differ from Microsoft OneNote.
+- DWG is displayed as a projection of the modelspace onto the XY plane. ACIS objects and a full 3D render are not supported by the ezdxf engine.
+- Archives are displayed only as a list of items: opening and extracting items from the preview window is not performed.
+- In icon view, files with identical displayed names are skipped during URI matching, so that the wrong file is not opened.
+- Manual icon placement uses Nemo's stock spatial navigation, not alphabetical order.
+
+## Removal
+
+```bash
+rm -rf ~/.local/lib/nemo-quick-preview
+rm -f ~/.local/share/nemo-python/extensions/nemo_quick_preview_navigation.py
+rm -f ~/.local/share/dbus-1/services/org.nemo.Preview.service
+nemo -q
+nemo
+```
+
+The saved geometry is removed separately if needed:
+
+```bash
+rm -rf ~/.config/nemo-quick-preview
+```
+
+## License
+
+The project is distributed under the MIT license. The full text is in the [LICENSE](LICENSE) file.

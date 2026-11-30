@@ -1,0 +1,162 @@
+# Nemo Quick Preview
+
+**Langues :** [Русский](README.md) | [English](README.en.md) | Français | [Italiano](README.it.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [Deutsch](README.de.md)
+
+Aperçu utilisateur d'images, de vidéos, de documents, de livres numériques, de fichiers audio et d'archives pour Nemo. Fonctionne via le contrat D-Bus standard de Nemo et l'extension `nemo-python` ; le Nemo du système n'est pas modifié.
+
+## Contrôles
+
+| Action | Touche |
+|---|---|
+| Ouvrir l'aperçu du fichier sélectionné / fermer l'aperçu en cours | `Space` |
+| Audio/vidéo : lecture / pause | `Space` |
+| Audio/vidéo : avance/rembobinage avec accélération en maintenant la touche | `Shift+←` / `Shift+→` |
+| Ouvrir le fichier en cours dans l'application par défaut du système et fermer l'aperçu | `Enter` |
+| Fermer l'aperçu | `Esc` |
+| Déplacer le fichier en cours vers la corbeille et fermer l'aperçu | `Delete` |
+| Vue en icônes : navigation spatiale entre les icônes | `←` `→` `↑` `↓` |
+| Vue en liste : ligne précédente / suivante | `↑` / `↓` |
+| Vue en liste : replier / déplier le dossier | `←` / `→` |
+| PDF et documents convertibles : page précédente / suivante | `PageUp` / `PageDown` ou `Shift+↑` / `Shift+↓` |
+| Graphismes : zoom arrière / avant ; texte : réduire / agrandir la police | `Ctrl+-` / `Ctrl+=` |
+| Document : bande verticale continue / mode page par page | `Ctrl+Shift+S` |
+| Supprimer les paramètres enregistrés du fichier en cours et rétablir les valeurs par défaut | `Ctrl+Shift+D` |
+| Audio : pause / reprise, avance et rembobinage | Bouton et curseur dans la fenêtre |
+| Activer ou désactiver la mémorisation de la position et de la taille de la fenêtre | `Ctrl+Shift+L` |
+
+La taille de la fenêtre se modifie par un simple glissement du cadre. L'image est redimensionnée avec la fenêtre en conservant ses proportions ; la vidéo est mise à l'échelle par `gtksink`. Les graphismes agrandis peuvent être défilés avec la molette de la souris ou avec deux doigts sur le pavé tactile, et déplacés par glissement avec le bouton gauche maintenu enfoncé. `Ctrl+Shift+S` réunit les pages du document en une bande verticale continue avec le même défilement ; au retour au mode page par page, la page en cours est conservée. Les PDF, EPUB, FB2 et DjVu sont rendus page par page via MuPDF avec un cache des pages ouvertes ; les pages sont mises à l'échelle selon la taille de la fenêtre. Dans les EPUB, FB2 et MOBI, `Ctrl+-` / `Ctrl+=` modifie précisément la taille de la police et redivise le texte en pages ; dans les autres documents, c'est l'échelle graphique qui est modifiée. Le numéro de la page en cours s'affiche dans le titre de la fenêtre.
+
+Lors de l'activation de la mémorisation, la géométrie actuelle est enregistrée dans `~/.config/nemo-quick-preview/geometry.json`. Les déplacements et changements de taille ultérieurs de la fenêtre épinglée sont enregistrés automatiquement. Si la fenêtre est ancrée à un bord ou à un coin via le redimensionnement de fenêtres du système, la zone réellement ancrée est conservée pour les ouvertures suivantes. La géométrie s'applique aux fichiers suivants et aux nouveaux lancements du service. Un nouveau `Ctrl+Shift+L` désactive le mode et supprime le fichier. L'état du basculement s'affiche dans le titre de la fenêtre.
+
+Pour les PDF, EPUB, FB2, MOBI, XPS, CBZ, DjVu et documents convertibles, la page en cours et l'échelle sont enregistrées automatiquement. Un fichier `sha256-<хэш содержимого>.spt` (l'espace réservé du nom signifie « empreinte du contenu ») est créé à côté du fichier source, avec l'empreinte SHA-256, le numéro de page `page` et le facteur `zoom` ; la position ne dépend donc pas du nom du document et est restaurée après son renommage. Pour les images, RAW, modèles 3D, DWG, fichiers texte, archives et polices, le facteur `zoom` est enregistré dans un fichier sidecar identique. Pour les documents bureautiques, l'empreinte est calculée sur le fichier source et non sur le PDF temporaire. Si le répertoire est accessible en lecture seule, l'aperçu continue de fonctionner et l'erreur d'enregistrement s'affiche dans le titre de la fenêtre.
+
+Pour l'audio et la vidéo, la position de lecture en cours est enregistrée au même format `sha256-<хэш содержимого>.spt` à côté du fichier, mais dans le champ `position` en secondes. Elle est écrite périodiquement, ainsi qu'à la pause, lors de l'avance/rembobinage et à la fermeture de l'aperçu. Après la fin complète de la lecture, la position enregistrée est réinitialisée au début.
+
+`Delete` déplace le fichier vers la corbeille du système via `Gio.File.trash()` sans confirmation supplémentaire. La restauration s'effectue avec les moyens standard du système d'exploitation. Si la corbeille n'est pas disponible pour le système de fichiers en cours, une erreur s'affiche.
+
+## Formats pris en charge
+
+- Images et vidéos ; les RAW CR2/NEF/ARW/DNG sont décodés via LibRaw/rawpy. Les PSD/XCF sont convertis via ImageMagick, les AI via MuPDF ou Ghostscript.
+- STL et OBJ : rendu hors écran (offscreen) de la géométrie 3D via trimesh et Matplotlib.
+- DWG : conversion en DXF via LibreDWG et rendu via ezdxf avec échelle automatique.
+- OneNote `.one` : conversion locale en PDF via Aspose.Note FOSS, sans Microsoft Office ni requêtes réseau.
+- HTML : rendu statique via WeasyPrint, sans JavaScript ni ressources réseau ; en cas d'erreur, un mode texte de repli est disponible.
+- Polices TTF, OTF, WOFF et WOFF2 : nom, style, échantillons de texte et caractères.
+- Texte, Markdown et code source : chargement d'au plus 1 Mio, coloration syntaxique via GtkSourceView. Si la limite est dépassée, un avertissement s'affiche en bas de la fenêtre.
+- DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF et VSD : LibreOffice convertit le document en un PDF temporaire.
+- PDF, EPUB, FB2, MOBI sans DRM, XPS et CBZ : rendu directement via MuPDF ; DjVu, page par page via DjVuLibre et MuPDF.
+- Audio : pochette, titre, artiste, album, durée, pause et avance/rembobinage via GStreamer.
+- ZIP, TAR (y compris les variantes compressées), 7z, RAR, ISO et CAB : nom, taille et date des éléments, sans extraction de l'archive.
+
+Les conversions et le rendu PDF s'effectuent dans un répertoire temporaire, qui est supprimé au changement de fichier ou à la fermeture de l'aperçu. Les documents et les archives nécessitent des fichiers locaux.
+
+## Dépendances
+
+- Nemo avec `nemo-python`.
+- Python 3, PyGObject et `python3-venv`.
+- GTK 3, GtkSourceView 4, GdkPixbuf, ATK.
+- GStreamer avec `playbin`, `gtksink`, `GstPbutils` et les codecs pour les formats souhaités.
+- MuPDF 2.2 pour PDF, EPUB, FB2, MOBI, XPS et CBZ ; l'installateur crée un `venv` isolé et l'installe via pip.
+- DjVuLibre pour DjVu ; en l'absence de `ddjvu` système, l'installateur décompresse les paquets Ubuntu dans un répertoire utilisateur sans `sudo`.
+- LibreOffice pour les documents bureautiques, ODF, RTF et VSD.
+- `rawpy`/LibRaw pour les RAW CR2, NEF, ARW et DNG.
+- FontTools et Brotli pour les polices ; les WOFF/WOFF2 sont convertis en un TTF temporaire et Fontconfig enregistre la police pour Pango.
+- WeasyPrint pour le rendu HTML statique.
+- ImageMagick pour PSD/XCF et Ghostscript pour les variantes PostScript des AI.
+- trimesh, NumPy et Matplotlib pour le rendu hors écran STL/OBJ.
+- LibreDWG et ezdxf pour DWG ; en l'absence de `dwg2dxf` système, l'installateur compile LibreDWG dans le répertoire utilisateur, ce qui nécessite GCC, Make et curl.
+- Aspose.Note FOSS et ReportLab pour la conversion locale de OneNote en PDF.
+- `p7zip-full` pour 7z, ISO et CAB ; ZIP et TAR sont lus avec les moyens de Python. Pour RAR, `p7zip-rar` ou `unrar` est nécessaire.
+
+Pour Ubuntu :
+
+```bash
+sudo apt install \
+  nemo nemo-python python3-gi python3-venv \
+  gir1.2-atk-1.0 gir1.2-gdk-pixbuf-2.0 \
+  gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
+  gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  libreoffice p7zip-full unrar imagemagick ghostscript \
+  build-essential curl
+```
+
+Le paquet standard `nemo-preview` n'est pas nécessaire. Le service D-Bus utilisateur a la priorité sur le service système du même nom.
+
+## Installation
+
+```bash
+git clone https://github.com/LoginByCall/nemo-quick-preview.git
+cd nemo-quick-preview
+./install.sh
+nemo -q
+nemo
+```
+
+`sudo` n'est pas nécessaire. L'installateur copie les fichiers dans les répertoires utilisateur, enregistre le service D-Bus et arrête l'ancien processus d'aperçu. Lors de la première installation, le réseau et les métadonnées des paquets Ubuntu sont nécessaires : les dépendances Python sont installées via pip dans un `venv` isolé, en l'absence de `dwg2dxf` système un LibreDWG local est compilé, et en l'absence de `ddjvu` système les paquets DjVuLibre sont téléchargés via `apt download` puis décompressés dans le répertoire utilisateur. Le redémarrage de Nemo est nécessaire pour charger l'extension de navigation.
+
+## Structure du projet
+
+```text
+Nemo-preview/
+├── install.sh
+├── README.md
+└── src/
+    ├── nemo_quick_preview.py
+    ├── nemo_quick_preview_formats.py
+    └── nemo_quick_preview_navigation.py
+```
+
+| Fichier | Rôle | Installé dans |
+|---|---|---|
+| `src/nemo_quick_preview.py` | Fenêtre GTK, multimédia, PDF, documents, texte, archives, touches, géométrie | `~/.local/lib/nemo-quick-preview/` |
+| `src/nemo_quick_preview_formats.py` | Détection des formats, lecture de texte limitée, conversion, métadonnées d'archives | `~/.local/lib/nemo-quick-preview/` |
+| `src/nemo_quick_preview_navigation.py` | Navigation via la vue active de Nemo | `~/.local/share/nemo-python/extensions/` |
+| Service D-Bus créé par l'installateur | Lancement automatique de l'aperçu à la demande de Nemo | `~/.local/share/dbus-1/services/org.nemo.Preview.service` |
+
+## Architecture
+
+- `org.nemo.Preview`, `/org/nemo/Preview` : interface standard de Nemo avec les méthodes `ShowFile(uri, xid, closeIfAlreadyShown)` et `Close()`. Le XID de la fenêtre source sert à naviguer dans la bonne fenêtre de Nemo.
+- `org.nemo.Preview.Navigation`, `/org/nemo/Preview/Navigation` : interface interne du projet pour mémoriser la fenêtre active et transmettre la navigation.
+- La vue en liste utilise le `GtkTreeModel` réel, de sorte que le critère de tri en cours et l'ordre inverse sont conservés.
+- La vue en icônes/compacte reçoit la flèche directement via `NemoIconContainer` ; l'URI sélectionné est mis en correspondance avec l'élément d'accessibilité.
+- MuPDF ouvre directement les PDF, EPUB, FB2, MOBI, XPS et CBZ. DjVuLibre n'extrait que la page DjVu demandée dans un PDF d'une seule page, que MuPDF rend ensuite ; le PDF temporaire est supprimé immédiatement après le rendu de la page et la conversion de tout le livre n'est pas effectuée. La première page ou la page enregistrée est rendue dans un thread d'arrière-plan avec une taille allant jusqu'à 2000 px. Les autres pages ne sont rendues qu'à leur ouverture et conservées dans un cache PNG temporaire jusqu'au changement de fichier ou à la fermeture de l'aperçu.
+- Les documents bureautiques, ODF, RTF et VSD sont convertis en PDF par LibreOffice dans un répertoire temporaire isolé, puis le même moteur de rendu MuPDF est utilisé. La conversion s'exécute dans un thread d'arrière-plan ; le résultat est ignoré si l'utilisateur a déjà sélectionné un autre fichier ou fermé l'aperçu.
+- GtkSourceView sélectionne le langage d'après le nom et le type MIME du fichier. Le backend texte lit au maximum 1 Mio plus un octet, afin de déterminer la troncature.
+- L'audio utilise `GstPbutils.Discoverer` pour les balises et la pochette, et `playbin` pour la lecture et l'avance/rembobinage. L'audio et la vidéo partagent les mêmes commandes lecture/pause sur `Space`, l'avance/rembobinage accéléré Shift+flèches et le sidecar SHA-256 avec la position en secondes.
+- Le RAW est décodé dans un thread d'arrière-plan via rawpy : le JPEG/bitmap intégré est d'abord extrait ; en son absence, un décodage complet est effectué. Le résultat est affiché par le moteur de rendu d'images commun.
+- Les TTF/OTF sont enregistrées directement dans Fontconfig ; les WOFF/WOFF2 sont d'abord convertis en un TTF temporaire par FontTools. Les échantillons de texte sont affichés via Pango.
+- Le HTML est rendu par WeasyPrint dans un thread d'arrière-plan. JavaScript n'est pas exécuté et les ressources HTTP/HTTPS/FTP sont bloquées ; en cas d'erreur, l'ancien aperçu textuel est rouvert. Les AI compatibles PDF sont ouverts par MuPDF, les AI PostScript sont convertis par Ghostscript. Les PSD/XCF et STL/OBJ sont rendus en PNG temporaires via ImageMagick et Matplotlib Agg respectivement.
+- OneNote est converti en PDF temporaire par Aspose.Note FOSS et utilise le moteur page par page commun avec mémorisation de la position. Le DWG est converti en DXF par LibreDWG dans un thread d'arrière-plan et rendu par ezdxf via Matplotlib Agg avec mise à l'échelle automatique du modelspace.
+- Les ZIP/TAR sont lus via `zipfile`/`tarfile`, les 7z/ISO/CAB via `7z l -slt`, les RAR via 7z avec repli sur `unrar lt` ; le contenu des éléments n'est pas extrait.
+- Le service est lancé avec `GDK_BACKEND=x11`. Cela est nécessaire pour conserver la position absolue de la fenêtre : Wayland ne fournit pas cette possibilité à l'application. Un XWayland en fonctionnement est requis.
+
+## Limitations
+
+- L'aperçu texte est limité à 1 Mio ; le Markdown et le code source sont affichés comme du texte avec coloration, et non comme une page HTML rendue.
+- Les EPUB et FB2 sont affichés avec la mise en page paginée de MuPDF ; elle peut différer de celle d'une liseuse spécialisée.
+- OneNote est affiché via l'export PDF d'Aspose.Note FOSS ; la disposition des éléments peut différer de celle de Microsoft OneNote.
+- Le DWG est affiché comme une projection du modelspace sur le plan XY. Les objets ACIS et un rendu 3D complet ne sont pas pris en charge par le moteur ezdxf.
+- Les archives ne sont affichées que sous forme de liste d'éléments : l'ouverture et l'extraction d'éléments depuis la fenêtre d'aperçu ne sont pas effectuées.
+- Dans la vue en icônes, les fichiers portant le même nom affiché sont ignorés lors de la mise en correspondance des URI, afin de ne pas ouvrir le mauvais fichier.
+- Le placement manuel des icônes utilise la navigation spatiale standard de Nemo, et non l'ordre alphabétique.
+
+## Désinstallation
+
+```bash
+rm -rf ~/.local/lib/nemo-quick-preview
+rm -f ~/.local/share/nemo-python/extensions/nemo_quick_preview_navigation.py
+rm -f ~/.local/share/dbus-1/services/org.nemo.Preview.service
+nemo -q
+nemo
+```
+
+La géométrie enregistrée se supprime séparément si nécessaire :
+
+```bash
+rm -rf ~/.config/nemo-quick-preview
+```
+
+## Licence
+
+Le projet est distribué sous licence MIT. Le texte complet se trouve dans le fichier [LICENSE](LICENSE).

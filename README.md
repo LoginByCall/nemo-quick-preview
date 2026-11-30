@@ -1,5 +1,7 @@
 # Nemo Quick Preview
 
+**Языки:** Русский | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [Deutsch](README.de.md)
+
 Пользовательский предпросмотр изображений, видео, документов, электронных книг, аудио и архивов для Nemo. Работает через штатный D-Bus-контракт Nemo и расширение `nemo-python`; системный Nemo не изменяется.
 
 ## Управление
