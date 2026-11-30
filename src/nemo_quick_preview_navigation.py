@@ -18,6 +18,9 @@ BUS_XML = """
       <arg type="s" direction="in" name="currentUri" />
       <arg type="i" direction="in" name="sourceXid" />
     </method>
+    <method name="Activate">
+      <arg type="i" direction="in" name="sourceXid" />
+    </method>
   </interface>
 </node>
 """
@@ -48,6 +51,8 @@ class PreviewNavigationService:
             if method == "Navigate":
                 keyval, current_uri, source_xid = parameters.unpack()
                 self.navigate(keyval, current_uri, source_xid)
+            elif method == "Activate":
+                self.remember_active_window(parameters.unpack()[0])
             invocation.return_value(None)
         except Exception as error:
             invocation.return_error_literal(Gio.dbus_error_quark(), Gio.DBusError.FAILED, str(error))

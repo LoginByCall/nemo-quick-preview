@@ -55,7 +55,7 @@ class FontData:
 
 
 class DocumentRenderer:
-    def __init__(self, path: str):
+    def __init__(self, path: str, font_scale: float = 1.0):
         if pymupdf is None:
             raise RuntimeError(
                 "Для PDF, EPUB, FB2, MOBI, XPS, CBZ и DjVu нужен MuPDF. "
@@ -63,7 +63,17 @@ class DocumentRenderer:
             )
         try:
             self.document = pymupdf.open(path)
+            self.is_reflowable = self.document.is_reflowable
+            if self.is_reflowable and font_scale != 1.0:
+                rect = self.document[0].rect
+                self.document.layout(
+                    width=rect.width, height=rect.height, fontsize=11 * font_scale
+                )
             self.page_count = self.document.page_count
+            self.page_sizes = [
+                (self.document[index].rect.width, self.document[index].rect.height)
+                for index in range(self.page_count)
+            ]
         except Exception as exc:
             raise RuntimeError(f"MuPDF не смог открыть «{path}»: {exc}") from exc
         if self.page_count < 1:
@@ -99,6 +109,8 @@ class DocumentRenderer:
 class DjvuRenderer:
     def __init__(self, path: str):
         self.path = path
+        self.is_reflowable = False
+        self.page_sizes = None
         result = _run_conversion(
             ["djvused", path, "-e", "n"], Path(path), "djvulibre-bin"
         )
@@ -133,10 +145,10 @@ class DjvuRenderer:
                 renderer.render_page(0, output, max_dimension)
 
 
-def open_document_renderer(path: str):
+def open_document_renderer(path: str, font_scale: float = 1.0):
     if Path(path).suffix.lower() in _DJVU_EXTENSIONS:
         return DjvuRenderer(path)
-    return DocumentRenderer(path)
+    return DocumentRenderer(path, font_scale)
 
 
 _OFFICE_EXTENSIONS = frozenset({

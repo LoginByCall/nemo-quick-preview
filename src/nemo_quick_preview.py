@@ -80,6 +80,7 @@ class PreviewWindow(Gtk.Window):
         self.media_content_hash = None
         self.media_position = 0.0
         self.media_user_interacted = False
+        self.media_metadata_reset = False
         self.media_restore_attempts = 0
         self.media_last_save_time = 0.0
         self.media_seek_timeout_id = 0
@@ -95,10 +96,30 @@ class PreviewWindow(Gtk.Window):
         self.pdf_temp_dir = None
         self.font_temp_dir = None
         self.pdf_drawing_area = None
+        self.pdf_reflowable = False
         self.pdf_render_lock = threading.Lock()
+        self.image_drawing_area = None
+        self.font_targets = []
+        self.zoom = 1.0
+        self.zoom_sidecar_path = None
+        self.zoom_content_hash = None
+        self.zoom_user_interacted = False
+        self.image_pan_x = 0.0
+        self.image_pan_y = 0.0
+        self.drag_origin = None
+        self.continuous = False
+        self.continuous_page_sizes = None
+        self.continuous_layout = []
+        self.continuous_layout_width = 0
+        self.continuous_total_height = 0.0
+        self.continuous_offset_x = 0.0
+        self.continuous_offset_y = 0.0
+        self.continuous_pixbufs = {}
+        self.continuous_page_timeout_id = 0
         self.file_title = "Nemo Preview"
         self.title_timeout_id = 0
         self.focus_source_id = 0
+        self.geometry_restore_source_id = 0
         self.control_key_pressed = False
         self.remember_geometry = False
         self.saved_geometry = None
@@ -186,17 +207,34 @@ class PreviewWindow(Gtk.Window):
         self.set_title(text)
         self.title_timeout_id = GLib.timeout_add(1500, self.restore_title)
 
-    def on_configure_event(self, widget, event):
-        if self.remember_geometry:
+    def current_geometry(self):
+        gdk_window = self.get_window()
+        if gdk_window is None:
             x, y = self.get_position()
-            width, height = self.get_size()
-            geometry = (x, y, width, height)
-            if geometry != self.saved_geometry:
-                self.saved_geometry = geometry
-                try:
-                    self.save_geometry()
-                except OSError as error:
-                    self.show_status(f"Nemo Preview — ошибка: {error}")
+        else:
+            frame = gdk_window.get_frame_extents()
+            x, y = frame.x, frame.y
+        width, height = self.get_size()
+        return x, y, width, height
+
+    def update_saved_geometry(self):
+        if (
+            not self.remember_geometry
+            or self.geometry_restore_source_id
+            or not self.get_visible()
+        ):
+            return False
+        geometry = self.current_geometry()
+        if geometry != self.saved_geometry:
+            self.saved_geometry = geometry
+            try:
+                self.save_geometry()
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка: {error}")
+        return False
+
+    def on_configure_event(self, widget, event):
+        self.update_saved_geometry()
         return False
 
     def toggle_geometry(self):
@@ -211,9 +249,7 @@ class PreviewWindow(Gtk.Window):
             self.show_status("Nemo Preview — запоминание геометрии отключено")
             return
 
-        x, y = self.get_position()
-        width, height = self.get_size()
-        self.saved_geometry = (x, y, width, height)
+        self.saved_geometry = self.current_geometry()
         try:
             self.save_geometry()
         except OSError as error:
@@ -224,6 +260,9 @@ class PreviewWindow(Gtk.Window):
         self.show_status("Nemo Preview — геометрия запомнена")
 
     def present_preview(self, default_width, default_height):
+        if self.geometry_restore_source_id:
+            GLib.Source.remove(self.geometry_restore_source_id)
+        self.geometry_restore_source_id = GLib.idle_add(self.finish_geometry_restore)
         self.set_default_size(default_width, default_height)
         self.show_all()
         if self.remember_geometry and self.saved_geometry is not None:
@@ -235,6 +274,10 @@ class PreviewWindow(Gtk.Window):
         self.deiconify()
         self.present()
         self.schedule_focus()
+
+    def finish_geometry_restore(self):
+        self.geometry_restore_source_id = 0
+        return False
 
     def schedule_focus(self):
         if not self.focus_source_id:
@@ -265,6 +308,15 @@ class PreviewWindow(Gtk.Window):
         iconic = Gdk.WindowState.ICONIFIED
         if event.changed_mask & iconic and not event.new_window_state & iconic:
             self.schedule_focus()
+        tiled = (
+            Gdk.WindowState.TILED
+            | Gdk.WindowState.TOP_TILED
+            | Gdk.WindowState.BOTTOM_TILED
+            | Gdk.WindowState.LEFT_TILED
+            | Gdk.WindowState.RIGHT_TILED
+        )
+        if event.changed_mask & tiled:
+            GLib.idle_add(self.update_saved_geometry)
         return False
 
     def stop_playback(self):
@@ -291,18 +343,28 @@ class PreviewWindow(Gtk.Window):
         self.media_content_hash = None
         self.media_position = 0.0
         self.media_user_interacted = False
+        self.media_metadata_reset = False
         self.media_restore_attempts = 0
         self.media_last_save_time = 0.0
         self.media_seek_direction = 0
         self.media_seek_step = 1.0
 
     def clear_pdf(self):
+        if self.continuous_page_timeout_id:
+            GLib.Source.remove(self.continuous_page_timeout_id)
+            self.continuous_page_timeout_id = 0
         self.pdf_path = None
         self.pdf_page_count = 0
         self.pdf_page_index = 0
         self.pdf_sidecar_path = None
         self.pdf_content_hash = None
         self.pdf_drawing_area = None
+        self.pdf_reflowable = False
+        self.continuous = False
+        self.continuous_page_sizes = None
+        self.continuous_layout = []
+        self.continuous_layout_width = 0
+        self.continuous_pixbufs = {}
         if self.pdf_temp_dir is not None:
             self.pdf_temp_dir.cleanup()
             self.pdf_temp_dir = None
@@ -312,14 +374,28 @@ class PreviewWindow(Gtk.Window):
             self.font_temp_dir.cleanup()
             self.font_temp_dir = None
 
+    def reset_zoom(self):
+        self.zoom = 1.0
+        self.zoom_sidecar_path = None
+        self.zoom_content_hash = None
+        self.zoom_user_interacted = False
+
+    def swap_content(self, widget):
+        for child in self.content.get_children():
+            self.content.remove(child)
+        self.content.pack_start(widget, True, True, 0)
+
     def replace_content(self, widget):
         self.stop_playback()
         self.clear_pdf()
         self.clear_font()
         self.image_pixbuf = None
-        for child in self.content.get_children():
-            self.content.remove(child)
-        self.content.pack_start(widget, True, True, 0)
+        self.image_drawing_area = None
+        self.font_targets = []
+        self.image_pan_x = 0.0
+        self.image_pan_y = 0.0
+        self.drag_origin = None
+        self.swap_content(widget)
 
     def show_message(self, text):
         label = Gtk.Label(label=text, wrap=True, justify=Gtk.Justification.CENTER)
@@ -328,18 +404,103 @@ class PreviewWindow(Gtk.Window):
         self.update_title()
         self.present_preview(480, 180)
 
+    def create_image_canvas(self):
+        image = Gtk.DrawingArea()
+        image.set_size_request(1, 1)
+        image.set_can_focus(False)
+        image.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+        )
+        image.connect("draw", self.draw_image)
+        image.connect("scroll-event", self.on_canvas_scroll)
+        image.connect("button-press-event", self.on_canvas_button_press)
+        image.connect("button-release-event", self.on_canvas_button_release)
+        image.connect("motion-notify-event", self.on_canvas_motion)
+        return image
+
+    def scroll_deltas(self, event):
+        if event.direction == Gdk.ScrollDirection.SMOOTH:
+            return event.delta_x * 60, event.delta_y * 60
+        dx = 60 if event.direction == Gdk.ScrollDirection.RIGHT else 0
+        dy = 60 if event.direction == Gdk.ScrollDirection.DOWN else 0
+        if event.direction == Gdk.ScrollDirection.LEFT:
+            dx = -60
+        elif event.direction == Gdk.ScrollDirection.UP:
+            dy = -60
+        return dx, dy
+
+    def clamp_image_pan(self, widget):
+        if self.image_pixbuf is None:
+            return
+        allocation = widget.get_allocation()
+        width = self.image_pixbuf.get_width()
+        height = self.image_pixbuf.get_height()
+        scale = min(allocation.width / width, allocation.height / height) * self.zoom
+        max_x = max(0.0, (width * scale - allocation.width) / 2)
+        max_y = max(0.0, (height * scale - allocation.height) / 2)
+        self.image_pan_x = max(-max_x, min(max_x, self.image_pan_x))
+        self.image_pan_y = max(-max_y, min(max_y, self.image_pan_y))
+
+    def on_canvas_scroll(self, widget, event):
+        dx, dy = self.scroll_deltas(event)
+        if self.continuous:
+            self.scroll_continuous(dx, dy)
+        else:
+            self.image_pan_x -= dx
+            self.image_pan_y -= dy
+            self.clamp_image_pan(widget)
+            widget.queue_draw()
+        return True
+
+    def on_canvas_button_press(self, widget, event):
+        if event.button == 1:
+            self.drag_origin = (event.x, event.y)
+            return True
+        return False
+
+    def on_canvas_button_release(self, widget, event):
+        if event.button == 1:
+            self.drag_origin = None
+            if self.continuous:
+                self.schedule_continuous_page()
+            return True
+        return False
+
+    def on_canvas_motion(self, widget, event):
+        if self.drag_origin is None or not event.state & Gdk.ModifierType.BUTTON1_MASK:
+            return False
+        x, y = event.x, event.y
+        dx = x - self.drag_origin[0]
+        dy = y - self.drag_origin[1]
+        self.drag_origin = (x, y)
+        if self.continuous:
+            self.scroll_continuous(-dx, -dy, save=False)
+        else:
+            self.image_pan_x += dx
+            self.image_pan_y += dy
+            self.clamp_image_pan(widget)
+            widget.queue_draw()
+        return True
+
     def draw_image(self, widget, cairo_context):
+        if self.continuous:
+            return self.draw_continuous(widget, cairo_context)
         if self.image_pixbuf is None:
             return False
         allocation = widget.get_allocation()
         width = self.image_pixbuf.get_width()
         height = self.image_pixbuf.get_height()
-        scale = min(allocation.width / width, allocation.height / height)
+        scale = min(allocation.width / width, allocation.height / height) * self.zoom
         if scale <= 0:
             return False
+        self.clamp_image_pan(widget)
         cairo_context.translate(
-            (allocation.width - width * scale) / 2,
-            (allocation.height - height * scale) / 2,
+            (allocation.width - width * scale) / 2 + self.image_pan_x,
+            (allocation.height - height * scale) / 2 + self.image_pan_y,
         )
         cairo_context.scale(scale, scale)
         Gdk.cairo_set_source_pixbuf(cairo_context, self.image_pixbuf, 0, 0)
@@ -347,11 +508,10 @@ class PreviewWindow(Gtk.Window):
         return False
 
     def display_image(self, pixbuf):
-        image = Gtk.DrawingArea()
-        image.set_size_request(1, 1)
+        image = self.create_image_canvas()
         self.replace_content(image)
         self.image_pixbuf = pixbuf
-        image.connect("draw", self.draw_image)
+        self.image_drawing_area = image
 
         screen_width, screen_height = self.monitor_size()
         scale = min(
@@ -363,6 +523,44 @@ class PreviewWindow(Gtk.Window):
             max(240, int(pixbuf.get_width() * scale)),
             max(160, int(pixbuf.get_height() * scale)),
         )
+
+    def apply_font_zoom(self):
+        for target, description, base_size in self.font_targets:
+            scaled = description.copy()
+            scaled.set_size(max(1, round(base_size * self.zoom * Pango.SCALE)))
+            if isinstance(target, Gtk.CellRendererText):
+                target.set_property("font", scaled.to_string())
+            else:
+                target.override_font(scaled)
+
+    def apply_zoom(self):
+        if self.image_drawing_area is not None:
+            self.image_drawing_area.queue_draw()
+        self.apply_font_zoom()
+
+    def change_zoom(self, direction):
+        if self.image_drawing_area is None and not self.font_targets:
+            return False
+        zoom = max(0.25, min(8.0, self.zoom * (1.25 if direction > 0 else 0.8)))
+        if zoom == self.zoom:
+            return True
+        if self.pdf_path is not None and self.pdf_reflowable:
+            return self.change_ebook_zoom(zoom)
+        self.zoom = zoom
+        self.image_pan_x = 0.0
+        self.image_pan_y = 0.0
+        if self.continuous:
+            self.continuous_layout_width = 0
+            self.continuous_offset_x = 0.0
+        self.zoom_user_interacted = True
+        self.apply_zoom()
+        try:
+            self.save_zoom()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения масштаба: {error}")
+        else:
+            self.show_status(f"Nemo Preview — масштаб: {round(self.zoom * 100)}%")
+        return True
 
     def show_image(self, file, uri):
         stream = file.read(None)
@@ -440,6 +638,7 @@ class PreviewWindow(Gtk.Window):
         title = Gtk.Label(label=f"{font.full_name}\n{font.family} — {font.style}", xalign=0)
         title.set_selectable(True)
         container.pack_start(title, False, False, 0)
+        font_targets = [(title, Pango.FontDescription("Sans"), 12)]
         samples = (
             (
                 "Съешь ещё этих мягких французских булок, да выпей чаю.\n"
@@ -457,14 +656,15 @@ class PreviewWindow(Gtk.Window):
             label = Gtk.Label(label=text, wrap=True, xalign=0)
             label.set_selectable(True)
             description = Pango.FontDescription.from_string(f"{font.family} {font.style}")
-            description.set_size(size * Pango.SCALE)
-            label.override_font(description)
+            font_targets.append((label, description, size))
             container.pack_start(label, False, False, 0)
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scrolled.add(container)
         self.replace_content(scrolled)
+        self.font_targets = font_targets
+        self.apply_font_zoom()
         self.font_temp_dir = temp_dir
         self.present_preview(800, 600)
 
@@ -502,6 +702,8 @@ class PreviewWindow(Gtk.Window):
             status.get_style_context().add_class("preview-status")
             container.pack_start(status, False, False, 0)
         self.replace_content(container)
+        self.font_targets = [(view, Pango.FontDescription("Monospace"), 12)]
+        self.apply_font_zoom()
         self.update_title()
         self.present_preview(900, 700)
 
@@ -525,8 +727,10 @@ class PreviewWindow(Gtk.Window):
 
         tree = Gtk.TreeView(model=model)
         tree.set_can_focus(False)
+        font_targets = []
         for title, column, expand in (("Имя", 0, True), ("Размер", 1, False), ("Изменён", 2, False)):
             renderer = Gtk.CellRendererText()
+            font_targets.append((renderer, Pango.FontDescription("Sans"), 12))
             column_widget = Gtk.TreeViewColumn(title, renderer, text=column)
             column_widget.set_resizable(True)
             column_widget.set_expand(expand)
@@ -543,19 +747,22 @@ class PreviewWindow(Gtk.Window):
             label=f"Элементов: {len(entries)}. Архив не распаковывается.", xalign=0
         )
         status.get_style_context().add_class("preview-status")
+        font_targets.append((status, Pango.FontDescription("Sans"), 10))
         container.pack_start(status, False, False, 0)
         self.replace_content(container)
+        self.font_targets = font_targets
+        self.apply_font_zoom()
         self.update_title()
         self.present_preview(850, 600)
 
-    def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None):
-        output = temp_dir / f"page-{page_index + 1}.png"
+    def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None, font_scale=1.0):
+        output = temp_dir / f"page-{page_index + 1}-font-{font_scale:.3f}.png"
         with self.pdf_render_lock:
             if output.exists():
                 return output
             owns_renderer = renderer is None
             if owns_renderer:
-                renderer = open_document_renderer(path)
+                renderer = open_document_renderer(path, font_scale)
             try:
                 renderer.render_page(page_index, output, 2000)
             finally:
@@ -564,7 +771,7 @@ class PreviewWindow(Gtk.Window):
         return output
 
     def render_pdf_page(self, path, temp_dir, page_index):
-        output = self.render_pdf_page_file(path, temp_dir, page_index)
+        output = self.render_pdf_page_file(path, temp_dir, page_index, font_scale=self.zoom)
         return GdkPixbuf.Pixbuf.new_from_file(str(output))
 
     def load_sidecar(self, source_path):
@@ -594,19 +801,84 @@ class PreviewWindow(Gtk.Window):
         temporary.write_text(json.dumps(data), encoding="utf-8")
         temporary.replace(sidecar_path)
 
+    @staticmethod
+    def sidecar_zoom(data):
+        zoom = data.get("zoom", 1.0)
+        if (
+            type(zoom) not in (int, float)
+            or not math.isfinite(zoom)
+            or not 0.25 <= zoom <= 8.0
+        ):
+            print("Не удалось загрузить масштаб: некорректное значение", file=sys.stderr)
+            return 1.0
+        return float(zoom)
+
+    def load_zoom(self, source_path):
+        sidecar_path, content_hash, data = self.load_sidecar(source_path)
+        return sidecar_path, content_hash, self.sidecar_zoom(data)
+
+    def start_zoom_load(self, source_path):
+        generation = self.preview_generation
+        try:
+            threading.Thread(
+                target=self.load_zoom_worker,
+                args=(source_path, generation),
+                daemon=True,
+            ).start()
+        except Exception as error:
+            print(f"Не удалось запустить загрузку масштаба: {error}", file=sys.stderr)
+
+    def load_zoom_worker(self, source_path, generation):
+        try:
+            result = self.load_zoom(source_path)
+            error_message = None
+        except Exception as error:
+            result = (None, None, 1.0)
+            error_message = str(error)
+        GLib.idle_add(self.finish_zoom_load, generation, *result, error_message)
+
+    def finish_zoom_load(
+        self, generation, sidecar_path, content_hash, zoom, error_message
+    ):
+        if self.preview_is_stale(generation):
+            return False
+        if error_message is not None:
+            print(f"Не удалось загрузить масштаб: {error_message}", file=sys.stderr)
+            return False
+        self.zoom_sidecar_path = sidecar_path
+        self.zoom_content_hash = content_hash
+        if self.zoom_user_interacted:
+            try:
+                self.save_zoom()
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка сохранения масштаба: {error}")
+        else:
+            self.zoom = zoom
+            self.apply_zoom()
+        return False
+
+    def save_zoom(self):
+        values = {"zoom": round(self.zoom, 3)}
+        if self.pdf_sidecar_path is not None:
+            values["page"] = self.pdf_page_index + 1
+            self.save_sidecar(self.pdf_sidecar_path, self.pdf_content_hash, values)
+        elif self.zoom_sidecar_path is not None:
+            self.save_sidecar(self.zoom_sidecar_path, self.zoom_content_hash, values)
+
     def load_pdf_position(self, source_path):
         sidecar_path, content_hash, data = self.load_sidecar(source_path)
+        zoom = self.sidecar_zoom(data)
         page = data.get("page", 1)
         if type(page) is not int or page < 1:
             print("Не удалось загрузить позицию чтения: некорректный номер страницы", file=sys.stderr)
-            return sidecar_path, content_hash, 0
-        return sidecar_path, content_hash, page - 1
+            return sidecar_path, content_hash, 0, zoom
+        return sidecar_path, content_hash, page - 1, zoom
 
     def save_pdf_position(self):
         self.save_sidecar(
             self.pdf_sidecar_path,
             self.pdf_content_hash,
-            {"page": self.pdf_page_index + 1},
+            {"page": self.pdf_page_index + 1, "zoom": round(self.zoom, 3)},
         )
 
     def load_media_position(self, source_path):
@@ -621,11 +893,238 @@ class PreviewWindow(Gtk.Window):
             position = 0.0
         return sidecar_path, content_hash, float(position)
 
+    def continuous_page_size(self, page_index):
+        if self.continuous_page_sizes is not None:
+            return self.continuous_page_sizes[page_index]
+        return self.image_pixbuf.get_width(), self.image_pixbuf.get_height()
+
+    def clamp_continuous(self, widget):
+        allocation = widget.get_allocation()
+        max_y = max(0.0, self.continuous_total_height - allocation.height)
+        self.continuous_offset_y = max(0.0, min(max_y, self.continuous_offset_y))
+        max_width = max((width for _, width, _ in self.continuous_layout), default=0.0)
+        max_x = max(0.0, (max_width - allocation.width) / 2)
+        self.continuous_offset_x = max(-max_x, min(max_x, self.continuous_offset_x))
+
+    def build_continuous_layout(self, widget):
+        allocation = widget.get_allocation()
+        if allocation.width <= 1 or allocation.width == self.continuous_layout_width:
+            return
+        zoom = 1.0 if self.pdf_reflowable else self.zoom
+        page_width = max(1, allocation.width - 24) * zoom
+        y = 12.0
+        self.continuous_layout = []
+        for page_index in range(self.pdf_page_count):
+            width, height = self.continuous_page_size(page_index)
+            display_height = page_width * height / width
+            self.continuous_layout.append((y, page_width, display_height))
+            y += display_height + 12
+        self.continuous_total_height = y
+        self.continuous_layout_width = allocation.width
+        if self.continuous_layout:
+            self.continuous_offset_y = self.continuous_layout[self.pdf_page_index][0] - 12
+        self.continuous_offset_x = 0.0
+        self.clamp_continuous(widget)
+
+    def continuous_page_pixbuf(self, page_index):
+        if page_index not in self.continuous_pixbufs:
+            try:
+                self.continuous_pixbufs[page_index] = self.render_pdf_page(
+                    self.pdf_path, Path(self.pdf_temp_dir.name), page_index
+                )
+            except Exception as error:
+                print(f"Не удалось открыть страницу {page_index + 1}: {error}", file=sys.stderr)
+                self.continuous_pixbufs[page_index] = None
+        return self.continuous_pixbufs[page_index]
+
+    def draw_continuous(self, widget, cairo_context):
+        self.build_continuous_layout(widget)
+        allocation = widget.get_allocation()
+        visible = {
+            page_index
+            for page_index, (y, _, height) in enumerate(self.continuous_layout)
+            if y + height >= self.continuous_offset_y
+            and y <= self.continuous_offset_y + allocation.height
+        }
+        self.continuous_pixbufs = {
+            page_index: pixbuf
+            for page_index, pixbuf in self.continuous_pixbufs.items()
+            if page_index in visible
+        }
+        for page_index in visible:
+            pixbuf = self.continuous_page_pixbuf(page_index)
+            if pixbuf is None:
+                continue
+            y, width, height = self.continuous_layout[page_index]
+            cairo_context.save()
+            cairo_context.translate(
+                (allocation.width - width) / 2 + self.continuous_offset_x,
+                y - self.continuous_offset_y,
+            )
+            cairo_context.scale(width / pixbuf.get_width(), height / pixbuf.get_height())
+            Gdk.cairo_set_source_pixbuf(cairo_context, pixbuf, 0, 0)
+            cairo_context.paint()
+            cairo_context.restore()
+        return False
+
+    def scroll_continuous(self, dx, dy, save=True):
+        widget = self.pdf_drawing_area
+        if widget is None:
+            return
+        self.build_continuous_layout(widget)
+        self.continuous_offset_x -= dx
+        self.continuous_offset_y += dy
+        self.clamp_continuous(widget)
+        widget.queue_draw()
+        if save:
+            self.schedule_continuous_page()
+
+    def current_continuous_page(self):
+        for page_index, (y, _, height) in enumerate(self.continuous_layout):
+            if y + height > self.continuous_offset_y:
+                return page_index
+        return max(0, self.pdf_page_count - 1)
+
+    def finish_continuous_page(self):
+        self.continuous_page_timeout_id = 0
+        if not self.continuous:
+            return False
+        self.pdf_page_index = self.current_continuous_page()
+        pixbuf = self.continuous_pixbufs.get(self.pdf_page_index)
+        if pixbuf is not None:
+            self.image_pixbuf = pixbuf
+        self.update_title()
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения страницы: {error}")
+        return False
+
+    def schedule_continuous_page(self):
+        if self.continuous_page_timeout_id:
+            GLib.Source.remove(self.continuous_page_timeout_id)
+        self.continuous_page_timeout_id = GLib.timeout_add(250, self.finish_continuous_page)
+
+    def scroll_continuous_to_page(self, page_index):
+        widget = self.pdf_drawing_area
+        if widget is None:
+            return False
+        self.build_continuous_layout(widget)
+        if not self.continuous_layout:
+            return False
+        self.pdf_page_index = max(0, min(self.pdf_page_count - 1, page_index))
+        self.continuous_offset_y = self.continuous_layout[self.pdf_page_index][0] - 12
+        self.continuous_offset_x = 0.0
+        self.clamp_continuous(widget)
+        widget.queue_draw()
+        self.schedule_continuous_page()
+        return False
+
+    def initialize_continuous(self):
+        self.scroll_continuous_to_page(self.pdf_page_index)
+        return False
+
+    def show_paginated(self):
+        if self.continuous_page_timeout_id:
+            GLib.Source.remove(self.continuous_page_timeout_id)
+            self.continuous_page_timeout_id = 0
+        self.continuous = False
+        self.continuous_pixbufs = {}
+        self.continuous_layout = []
+        self.continuous_layout_width = 0
+        try:
+            self.image_pixbuf = self.render_pdf_page(
+                self.pdf_path, Path(self.pdf_temp_dir.name), self.pdf_page_index
+            )
+        except Exception as error:
+            self.show_status(f"Nemo Preview — ошибка открытия страницы: {error}")
+            return
+        image = self.create_image_canvas()
+        self.swap_content(image)
+        self.pdf_drawing_area = image
+        self.image_drawing_area = image
+        self.image_pan_x = 0.0
+        self.image_pan_y = 0.0
+        self.content.show_all()
+        self.update_title()
+        self.show_status("Nemo Preview — постраничный режим")
+
+    def show_continuous(self):
+        try:
+            with open_document_renderer(self.pdf_path, self.zoom) as renderer:
+                self.continuous_page_sizes = renderer.page_sizes
+        except Exception as error:
+            self.show_status(f"Nemo Preview — ошибка непрерывного режима: {error}")
+            return
+        self.continuous = True
+        self.continuous_pixbufs = {}
+        self.continuous_layout = []
+        self.continuous_layout_width = 0
+        self.continuous_offset_x = 0.0
+        self.continuous_offset_y = 0.0
+        image = self.create_image_canvas()
+        self.swap_content(image)
+        self.pdf_drawing_area = image
+        self.image_drawing_area = image
+        self.content.show_all()
+        GLib.idle_add(self.initialize_continuous)
+        self.show_status("Nemo Preview — непрерывная прокрутка")
+
+    def toggle_continuous(self):
+        if self.pdf_path is None:
+            return False
+        if self.continuous:
+            self.show_paginated()
+        else:
+            self.show_continuous()
+        return True
+
+    def change_ebook_zoom(self, zoom):
+        try:
+            with open_document_renderer(self.pdf_path, zoom) as renderer:
+                page_count = renderer.page_count
+                page_sizes = renderer.page_sizes
+                page_index = min(self.pdf_page_index, page_count - 1)
+                image_path = self.render_pdf_page_file(
+                    self.pdf_path,
+                    Path(self.pdf_temp_dir.name),
+                    page_index,
+                    renderer=renderer,
+                    font_scale=zoom,
+                )
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
+        except Exception as error:
+            self.show_status(f"Nemo Preview — ошибка изменения шрифта: {error}")
+            return True
+
+        self.zoom = zoom
+        self.zoom_user_interacted = True
+        self.pdf_page_count = page_count
+        self.pdf_page_index = page_index
+        self.image_pixbuf = pixbuf
+        if self.continuous:
+            self.continuous_page_sizes = page_sizes
+            self.continuous_pixbufs = {}
+            self.continuous_layout_width = 0
+            self.scroll_continuous_to_page(page_index)
+        self.update_title()
+        self.pdf_drawing_area.queue_draw()
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения масштаба: {error}")
+        else:
+            self.show_status(f"Nemo Preview — шрифт: {round(self.zoom * 100)}%")
+        return True
+
     def change_pdf_page(self, direction):
         if self.pdf_path is None:
             return
         page_index = max(0, min(self.pdf_page_count - 1, self.pdf_page_index + direction))
         if page_index == self.pdf_page_index:
+            return
+        if self.continuous:
+            self.scroll_continuous_to_page(page_index)
             return
         try:
             pixbuf = self.render_pdf_page(self.pdf_path, Path(self.pdf_temp_dir.name), page_index)
@@ -656,12 +1155,13 @@ class PreviewWindow(Gtk.Window):
 
     def load_pdf_worker(self, path, temp_dir, source_path, generation):
         try:
-            sidecar_path, content_hash, page_index = self.load_pdf_position(source_path)
-            with open_document_renderer(path) as renderer:
+            sidecar_path, content_hash, page_index, zoom = self.load_pdf_position(source_path)
+            with open_document_renderer(path, zoom) as renderer:
                 page_count = renderer.page_count
+                reflowable = renderer.is_reflowable
                 page_index = min(page_index, page_count - 1)
                 image_path = self.render_pdf_page_file(
-                    path, Path(temp_dir.name), page_index, renderer=renderer
+                    path, Path(temp_dir.name), page_index, renderer=renderer, font_scale=zoom
                 )
         except Exception as error:
             GLib.idle_add(self.finish_pdf_error, temp_dir, generation, str(error))
@@ -673,13 +1173,15 @@ class PreviewWindow(Gtk.Window):
                 generation,
                 page_count,
                 page_index,
+                zoom,
+                reflowable,
                 image_path,
                 sidecar_path,
                 content_hash,
             )
 
     def finish_pdf_load(
-        self, path, temp_dir, generation, page_count, page_index, image_path,
+        self, path, temp_dir, generation, page_count, page_index, zoom, reflowable, image_path,
         sidecar_path, content_hash,
     ):
         if self.preview_is_stale(generation):
@@ -688,7 +1190,8 @@ class PreviewWindow(Gtk.Window):
         try:
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
             self.display_pdf(
-                path, temp_dir, page_count, page_index, pixbuf, sidecar_path, content_hash
+                path, temp_dir, page_count, page_index, zoom, reflowable, pixbuf,
+                sidecar_path, content_hash
             )
         except Exception as error:
             temp_dir.cleanup()
@@ -702,11 +1205,13 @@ class PreviewWindow(Gtk.Window):
         return False
 
     def display_pdf(
-        self, path, temp_dir, page_count, page_index, pixbuf, sidecar_path, content_hash
+        self, path, temp_dir, page_count, page_index, zoom, reflowable, pixbuf,
+        sidecar_path, content_hash
     ):
-        image = Gtk.DrawingArea()
-        image.set_size_request(1, 1)
+        image = self.create_image_canvas()
         self.replace_content(image)
+        self.zoom = zoom
+        self.pdf_reflowable = reflowable
         self.pdf_path = path
         self.pdf_page_count = page_count
         self.pdf_page_index = page_index
@@ -715,7 +1220,7 @@ class PreviewWindow(Gtk.Window):
         self.pdf_temp_dir = temp_dir
         self.pdf_drawing_area = image
         self.image_pixbuf = pixbuf
-        image.connect("draw", self.draw_image)
+        self.image_drawing_area = image
         self.update_title()
 
         screen_width, screen_height = self.monitor_size()
@@ -806,6 +1311,8 @@ class PreviewWindow(Gtk.Window):
         temp_dir.cleanup()
         if not self.preview_is_stale(generation):
             print(f"Не удалось отрендерить HTML: {message}", file=sys.stderr)
+            if file.get_path() is not None:
+                self.start_zoom_load(file.get_path())
             self.show_text(file, mime_type)
             self.show_status("Nemo Preview — HTML показан как текст")
         return False
@@ -861,7 +1368,7 @@ class PreviewWindow(Gtk.Window):
         return self.media_restore_attempts < 20
 
     def save_media_position(self, position=None):
-        if self.media_sidecar_path is None:
+        if self.media_sidecar_path is None or self.media_metadata_reset:
             return
         if self.audio_ended:
             position = 0.0
@@ -888,6 +1395,7 @@ class PreviewWindow(Gtk.Window):
         seconds = max(0.0, seconds)
         if user:
             self.media_user_interacted = True
+            self.media_metadata_reset = False
         if not self.playbin.seek_simple(
             Gst.Format.TIME,
             Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
@@ -956,6 +1464,8 @@ class PreviewWindow(Gtk.Window):
                 self.show_status(f"Nemo Preview — ошибка сохранения позиции: {error}")
 
     def toggle_media(self, button=None):
+        if self.playbin is not None:
+            self.media_metadata_reset = False
         if self.playbin is None:
             return
         self.stop_media_seek()
@@ -1178,6 +1688,7 @@ class PreviewWindow(Gtk.Window):
 
         self.current_uri = uri
         self.preview_generation += 1
+        self.reset_zoom()
         file = Gio.File.new_for_uri(uri)
         self.file_title = file.get_basename() or "Nemo Preview"
         self.set_title(self.file_title)
@@ -1186,6 +1697,10 @@ class PreviewWindow(Gtk.Window):
             info = file.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
             mime_type = Gio.content_type_get_mime_type(info.get_content_type()) or ""
             kind = format_kind(file.get_basename() or "", mime_type)
+            if kind in (
+                "image", "raw", "font", "rendered_image", "model", "dwg", "text", "archive"
+            ) and file.get_path() is not None:
+                self.start_zoom_load(file.get_path())
             if kind in ("pdf", "ebook", "djvu"):
                 self.show_pdf(file)
             elif kind == "html":
@@ -1233,6 +1748,26 @@ class PreviewWindow(Gtk.Window):
             return
         self.close_preview()
 
+    def reset_saved_settings(self):
+        sidecar_path = (
+            self.pdf_sidecar_path or self.media_sidecar_path or self.zoom_sidecar_path
+        )
+        if self.current_uri is None or sidecar_path is None:
+            self.show_status("Nemo Preview — сохранённые настройки файла отсутствуют")
+            return
+        try:
+            sidecar_path.unlink(missing_ok=True)
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка удаления настроек: {error}")
+            return
+        if self.media_sidecar_path == sidecar_path:
+            self.media_metadata_reset = True
+            self.seek_media(0.0, user=False)
+            self.show_status("Nemo Preview — настройки файла сброшены")
+            return
+        self.show_file(self.current_uri, False)
+        self.show_status("Nemo Preview — настройки файла сброшены")
+
     def trash_current_file(self):
         if not self.current_uri:
             return
@@ -1248,10 +1783,16 @@ class PreviewWindow(Gtk.Window):
         if self.focus_source_id:
             GLib.Source.remove(self.focus_source_id)
             self.focus_source_id = 0
+        if self.geometry_restore_source_id:
+            GLib.Source.remove(self.geometry_restore_source_id)
+            self.geometry_restore_source_id = 0
         self.stop_playback()
         self.clear_pdf()
         self.clear_font()
         self.image_pixbuf = None
+        self.image_drawing_area = None
+        self.font_targets = []
+        self.reset_zoom()
         self.current_uri = None
         if self.title_timeout_id:
             GLib.Source.remove(self.title_timeout_id)
@@ -1268,6 +1809,25 @@ class PreviewWindow(Gtk.Window):
             event.state & Gdk.ModifierType.CONTROL_MASK
         )
         shift_pressed = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        if control_pressed and shift_pressed and (
+            event.hardware_keycode == 39 or event.keyval in (Gdk.KEY_s, Gdk.KEY_S)
+        ):
+            return self.toggle_continuous()
+        if control_pressed and shift_pressed and (
+            event.hardware_keycode == 40 or event.keyval in (Gdk.KEY_d, Gdk.KEY_D)
+        ):
+            self.reset_saved_settings()
+            return True
+        if control_pressed and event.keyval in (
+            Gdk.KEY_minus,
+            Gdk.KEY_KP_Subtract,
+            Gdk.KEY_equal,
+            Gdk.KEY_plus,
+            Gdk.KEY_KP_Add,
+        ):
+            return self.change_zoom(
+                1 if event.keyval in (Gdk.KEY_equal, Gdk.KEY_plus, Gdk.KEY_KP_Add) else -1
+            )
         geometry_key = event.hardware_keycode == 46 or event.keyval in (
             Gdk.KEY_l,
             Gdk.KEY_L,
@@ -1382,6 +1942,7 @@ class PreviewService:
                 uri, xid, close_if_already_shown = parameters.unpack()
                 if xid:
                     self.source_xid = xid
+                self.call_navigation("Activate", GLib.Variant("(i)", (xid,)))
                 self.window.show_file(uri, close_if_already_shown)
             elif method == "Close":
                 self.window.close_preview()
