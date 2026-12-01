@@ -40,9 +40,9 @@
 - STL и OBJ: offscreen-рендер 3D-геометрии через trimesh и Matplotlib.
 - DWG: преобразование через LibreDWG в DXF и рендер через ezdxf с автоматическим масштабом.
 - OneNote `.one`: локальное преобразование в PDF через Aspose.Note FOSS, без Microsoft Office и сетевых запросов.
-- HTML: статический рендер через WeasyPrint без JavaScript и сетевых ресурсов; при ошибке доступен текстовый fallback.
+- HTML и Markdown: статический рендер через WeasyPrint без JavaScript и сетевых ресурсов; при ошибке доступен текстовый fallback.
 - Шрифты TTF, OTF, WOFF и WOFF2: название, начертание, образцы текста и символы.
-- Текст, Markdown и исходный код: загружается не более 1 МиБ, синтаксис подсвечивается через GtkSourceView. При превышении ограничения внизу окна отображается предупреждение.
+- Текст и исходный код: загружается не более 1 МиБ, синтаксис подсвечивается через GtkSourceView. При превышении ограничения внизу окна отображается предупреждение.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF и VSD: LibreOffice преобразует документ во временный PDF.
 - PDF, EPUB, FB2, MOBI без DRM, XPS и CBZ: рендеринг напрямую через MuPDF; DjVu — постранично через DjVuLibre и MuPDF.
 - Аудио: обложка, название, исполнитель, альбом, длительность, пауза и перемотка через GStreamer.
@@ -61,7 +61,7 @@
 - LibreOffice для офисных документов, ODF, RTF и VSD.
 - `rawpy`/LibRaw для RAW CR2, NEF, ARW и DNG.
 - FontTools и Brotli для шрифтов; WOFF/WOFF2 преобразуются во временный TTF, Fontconfig регистрирует шрифт для Pango.
-- WeasyPrint для статического HTML-рендера.
+- Python-Markdown и WeasyPrint для статического HTML/Markdown-рендера.
 - ImageMagick для PSD/XCF и Ghostscript для PostScript-вариантов AI.
 - trimesh, NumPy и Matplotlib для offscreen-рендера STL/OBJ.
 - LibreDWG и ezdxf для DWG; при отсутствии системного `dwg2dxf` установщик собирает LibreDWG в пользовательском каталоге, для чего нужны GCC, Make и curl.

@@ -165,6 +165,7 @@ _IMAGE_EXTENSIONS = frozenset({
 _RAW_EXTENSIONS = frozenset({".cr2", ".nef", ".arw", ".dng"})
 _FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2"})
 _HTML_EXTENSIONS = frozenset({".html", ".htm", ".xhtml"})
+_MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown", ".mdown", ".mkd"})
 _RENDERED_IMAGE_EXTENSIONS = frozenset({".psd", ".xcf"})
 _MODEL_EXTENSIONS = frozenset({".stl", ".obj"})
 _DWG_EXTENSIONS = frozenset({".dwg"})
@@ -180,7 +181,7 @@ _AUDIO_EXTENSIONS = frozenset({
     ".amr", ".au", ".snd",
 })
 _TEXT_EXTENSIONS = frozenset({
-    ".txt", ".text", ".log", ".md", ".markdown", ".mdown", ".mkd",
+    ".txt", ".text", ".log",
     ".rst", ".adoc", ".asciidoc", ".org", ".csv", ".tsv", ".json",
     ".jsonl", ".ndjson", ".xml", ".xsd", ".xsl", ".xslt", ".html",
     ".htm", ".xhtml", ".css", ".scss", ".sass", ".less", ".js", ".mjs",
@@ -310,7 +311,10 @@ _TEXT_MIME_TYPES = frozenset({
     "application/x-sh", "application/x-shellscript", "application/x-python",
     "application/x-perl", "application/x-ruby", "application/x-php",
     "application/sql", "application/yaml", "application/x-yaml",
-    "application/toml", "application/markdown", "application/x-markdown",
+    "application/toml",
+})
+_MARKDOWN_MIME_TYPES = frozenset({
+    "text/markdown", "application/markdown", "application/x-markdown",
 })
 
 
@@ -400,6 +404,34 @@ def render_html_to_pdf(path: str, output_dir: str) -> str:
     output = Path(output_dir) / "document.pdf"
     fetcher = URLFetcher(allowed_protocols=("file", "data"))
     HTML(filename=path, url_fetcher=fetcher).write_pdf(str(output))
+    return str(output)
+
+
+def render_markdown_to_pdf(path: str, output_dir: str) -> str:
+    try:
+        from markdown import markdown
+        from weasyprint import HTML, URLFetcher
+    except ImportError as exc:
+        raise RuntimeError("Для Markdown-рендера нужны пакеты markdown и weasyprint.") from exc
+
+    data = read_text(path)
+    if data.truncated:
+        raise RuntimeError("Markdown-файл больше 1 МиБ; показан текстовый режим.")
+    body = markdown(data.text, extensions=("extra", "sane_lists"))
+    document = f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>
+@page {{ margin: 20mm; }}
+body {{ font-family: sans-serif; line-height: 1.5; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+code {{ font-family: monospace; }}
+img {{ max-width: 100%; }}
+table {{ border-collapse: collapse; }}
+th, td {{ border: 1px solid #999; padding: 0.3em 0.6em; }}
+</style></head><body>{body}</body></html>"""
+    output = Path(output_dir) / "document.pdf"
+    fetcher = URLFetcher(allowed_protocols=("file", "data"))
+    source = Path(path).resolve()
+    HTML(string=document, base_url=source.as_uri(), url_fetcher=fetcher).write_pdf(str(output))
     return str(output)
 
 
@@ -569,6 +601,8 @@ def format_kind(path: str, mime_type: str) -> str:
         return "font"
     if suffix in _HTML_EXTENSIONS:
         return "html"
+    if suffix in _MARKDOWN_EXTENSIONS:
+        return "markdown"
     if suffix in _RENDERED_IMAGE_EXTENSIONS:
         return "rendered_image"
     if suffix in _MODEL_EXTENSIONS:
@@ -592,6 +626,8 @@ def format_kind(path: str, mime_type: str) -> str:
         return "raw"
     if mime in _FONT_MIME_TYPES:
         return "font"
+    if mime in _MARKDOWN_MIME_TYPES:
+        return "markdown"
     if mime in _HTML_MIME_TYPES:
         return "html"
     if mime in _RENDERED_IMAGE_MIME_TYPES:

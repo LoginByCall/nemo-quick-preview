@@ -40,9 +40,9 @@ Pour l'audio et la vidéo, la position de lecture en cours est enregistrée au m
 - STL et OBJ : rendu hors écran (offscreen) de la géométrie 3D via trimesh et Matplotlib.
 - DWG : conversion en DXF via LibreDWG et rendu via ezdxf avec échelle automatique.
 - OneNote `.one` : conversion locale en PDF via Aspose.Note FOSS, sans Microsoft Office ni requêtes réseau.
-- HTML : rendu statique via WeasyPrint, sans JavaScript ni ressources réseau ; en cas d'erreur, un mode texte de repli est disponible.
+- HTML et Markdown : rendu statique via WeasyPrint, sans JavaScript ni ressources réseau ; en cas d'erreur, un mode texte de repli est disponible.
 - Polices TTF, OTF, WOFF et WOFF2 : nom, style, échantillons de texte et caractères.
-- Texte, Markdown et code source : chargement d'au plus 1 Mio, coloration syntaxique via GtkSourceView. Si la limite est dépassée, un avertissement s'affiche en bas de la fenêtre.
+- Texte et code source : chargement d'au plus 1 Mio, coloration syntaxique via GtkSourceView. Si la limite est dépassée, un avertissement s'affiche en bas de la fenêtre.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF et VSD : LibreOffice convertit le document en un PDF temporaire.
 - PDF, EPUB, FB2, MOBI sans DRM, XPS et CBZ : rendu directement via MuPDF ; DjVu, page par page via DjVuLibre et MuPDF.
 - Audio : pochette, titre, artiste, album, durée, pause et avance/rembobinage via GStreamer.
@@ -61,7 +61,7 @@ Les conversions et le rendu PDF s'effectuent dans un répertoire temporaire, qui
 - LibreOffice pour les documents bureautiques, ODF, RTF et VSD.
 - `rawpy`/LibRaw pour les RAW CR2, NEF, ARW et DNG.
 - FontTools et Brotli pour les polices ; les WOFF/WOFF2 sont convertis en un TTF temporaire et Fontconfig enregistre la police pour Pango.
-- WeasyPrint pour le rendu HTML statique.
+- Python-Markdown et WeasyPrint pour le rendu HTML/Markdown statique.
 - ImageMagick pour PSD/XCF et Ghostscript pour les variantes PostScript des AI.
 - trimesh, NumPy et Matplotlib pour le rendu hors écran STL/OBJ.
 - LibreDWG et ezdxf pour DWG ; en l'absence de `dwg2dxf` système, l'installateur compile LibreDWG dans le répertoire utilisateur, ce qui nécessite GCC, Make et curl.

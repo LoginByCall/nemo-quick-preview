@@ -40,9 +40,9 @@ Para audio y vídeo, la posición de reproducción actual se guarda en el mismo 
 - STL y OBJ: renderizado offscreen de la geometría 3D mediante trimesh y Matplotlib.
 - DWG: conversión mediante LibreDWG a DXF y renderizado mediante ezdxf con escala automática.
 - OneNote `.one`: conversión local a PDF mediante Aspose.Note FOSS, sin Microsoft Office ni peticiones de red.
-- HTML: renderizado estático mediante WeasyPrint sin JavaScript ni recursos de red; en caso de error hay disponible una alternativa de texto (fallback).
+- HTML y Markdown: renderizado estático mediante WeasyPrint sin JavaScript ni recursos de red; en caso de error hay disponible una alternativa de texto (fallback).
 - Fuentes TTF, OTF, WOFF y WOFF2: nombre, estilo tipográfico, muestras de texto y glifos.
-- Texto, Markdown y código fuente: se cargan como máximo 1 MiB y la sintaxis se resalta mediante GtkSourceView. Al superar el límite se muestra una advertencia en la parte inferior de la ventana.
+- Texto y código fuente: se cargan como máximo 1 MiB y la sintaxis se resalta mediante GtkSourceView. Al superar el límite se muestra una advertencia en la parte inferior de la ventana.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF y VSD: LibreOffice convierte el documento a un PDF temporal.
 - PDF, EPUB, FB2, MOBI sin DRM, XPS y CBZ: renderizado directamente mediante MuPDF; DjVu, página a página mediante DjVuLibre y MuPDF.
 - Audio: portada, título, intérprete, álbum, duración, pausa y retroceso/avance mediante GStreamer.
@@ -61,7 +61,7 @@ La conversión y el renderizado a PDF se realizan en un directorio temporal que 
 - LibreOffice para documentos de oficina, ODF, RTF y VSD.
 - `rawpy`/LibRaw para RAW CR2, NEF, ARW y DNG.
 - FontTools y Brotli para fuentes; WOFF/WOFF2 se convierten a un TTF temporal y Fontconfig registra la fuente para Pango.
-- WeasyPrint para el renderizado estático de HTML.
+- Python-Markdown y WeasyPrint para el renderizado estático de HTML/Markdown.
 - ImageMagick para PSD/XCF y Ghostscript para las variantes PostScript de AI.
 - trimesh, NumPy y Matplotlib para el renderizado offscreen de STL/OBJ.
 - LibreDWG y ezdxf para DWG; si no existe el `dwg2dxf` del sistema, el instalador compila LibreDWG en un directorio de usuario, para lo que se necesitan GCC, Make y curl.

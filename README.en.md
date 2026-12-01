@@ -40,9 +40,9 @@ For audio and video, the current playback position is saved in the same `sha256-
 - STL and OBJ: offscreen rendering of 3D geometry via trimesh and Matplotlib.
 - DWG: conversion via LibreDWG to DXF and rendering via ezdxf with automatic scaling.
 - OneNote `.one`: local conversion to PDF via Aspose.Note FOSS, without Microsoft Office and without network requests.
-- HTML: static rendering via WeasyPrint without JavaScript and network resources; a text fallback is available on error.
+- HTML and Markdown: static rendering via WeasyPrint without JavaScript and network resources; a text fallback is available on error.
 - TTF, OTF, WOFF and WOFF2 fonts: name, style, text samples and glyphs.
-- Text, Markdown and source code: at most 1 MiB is loaded, syntax is highlighted via GtkSourceView. When the limit is exceeded, a warning is shown at the bottom of the window.
+- Text and source code: at most 1 MiB is loaded, syntax is highlighted via GtkSourceView. When the limit is exceeded, a warning is shown at the bottom of the window.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF and VSD: LibreOffice converts the document to a temporary PDF.
 - PDF, EPUB, FB2, DRM-free MOBI, XPS and CBZ: rendered directly via MuPDF; DjVu is rendered page by page via DjVuLibre and MuPDF.
 - Audio: cover art, title, artist, album, duration, pause and seek via GStreamer.
@@ -61,7 +61,7 @@ Conversion and PDF rendering are performed in a temporary directory that is dele
 - LibreOffice for office documents, ODF, RTF and VSD.
 - `rawpy`/LibRaw for RAW CR2, NEF, ARW and DNG.
 - FontTools and Brotli for fonts; WOFF/WOFF2 are converted to a temporary TTF, and Fontconfig registers the font for Pango.
-- WeasyPrint for the static HTML renderer.
+- Python-Markdown and WeasyPrint for the static HTML/Markdown renderer.
 - ImageMagick for PSD/XCF and Ghostscript for PostScript variants of AI.
 - trimesh, NumPy and Matplotlib for the offscreen STL/OBJ renderer.
 - LibreDWG and ezdxf for DWG; if the system `dwg2dxf` is absent, the installer builds LibreDWG in a user directory, which requires GCC, Make and curl.

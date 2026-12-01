@@ -40,9 +40,9 @@ Bei Audio und Video wird die aktuelle Wiedergabeposition neben der Datei im selb
 - STL und OBJ: Offscreen-Rendering der 3D-Geometrie über trimesh und Matplotlib.
 - DWG: Konvertierung über LibreDWG in DXF und Rendering über ezdxf mit automatischem Maßstab.
 - OneNote `.one`: lokale Konvertierung in PDF über Aspose.Note FOSS, ohne Microsoft Office und ohne Netzwerkanfragen.
-- HTML: statisches Rendering über WeasyPrint ohne JavaScript und ohne Netzwerkressourcen; im Fehlerfall ist ein textbasierter Fallback verfügbar.
+- HTML und Markdown: statisches Rendering über WeasyPrint ohne JavaScript und ohne Netzwerkressourcen; im Fehlerfall ist ein textbasierter Fallback verfügbar.
 - Schriften TTF, OTF, WOFF und WOFF2: Name, Schriftschnitt, Textbeispiele und Zeichen.
-- Text, Markdown und Quellcode: Es werden höchstens 1 MiB geladen, die Syntax wird über GtkSourceView hervorgehoben. Bei Überschreitung des Limits wird unten im Fenster eine Warnung angezeigt.
+- Text und Quellcode: Es werden höchstens 1 MiB geladen, die Syntax wird über GtkSourceView hervorgehoben. Bei Überschreitung des Limits wird unten im Fenster eine Warnung angezeigt.
 - DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF und VSD: LibreOffice konvertiert das Dokument in ein temporäres PDF.
 - PDF, EPUB, FB2, MOBI ohne DRM, XPS und CBZ: direktes Rendering über MuPDF; DjVu seitenweise über DjVuLibre und MuPDF.
 - Audio: Cover, Titel, Interpret, Album, Dauer, Pause und Spulen über GStreamer.
@@ -61,7 +61,7 @@ Konvertierung und PDF-Rendering finden in einem temporären Verzeichnis statt, d
 - LibreOffice für Office-Dokumente, ODF, RTF und VSD.
 - `rawpy`/LibRaw für RAW CR2, NEF, ARW und DNG.
 - FontTools und Brotli für Schriften; WOFF/WOFF2 wird in eine temporäre TTF-Datei konvertiert, Fontconfig registriert die Schrift für Pango.
-- WeasyPrint für das statische HTML-Rendering.
+- Python-Markdown und WeasyPrint für das statische HTML-/Markdown-Rendering.
 - ImageMagick für PSD/XCF und Ghostscript für die PostScript-Varianten von AI.
 - trimesh, NumPy und Matplotlib für das Offscreen-Rendering von STL/OBJ.
 - LibreDWG und ezdxf für DWG; fehlt das systemweite `dwg2dxf`, kompiliert der Installer LibreDWG in einem Benutzerverzeichnis, wofür GCC, Make und curl benötigt werden.

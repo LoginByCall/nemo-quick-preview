@@ -35,6 +35,7 @@ from nemo_quick_preview_formats import (
     read_text,
     register_font,
     render_html_to_pdf,
+    render_markdown_to_pdf,
     render_dwg_preview,
     render_image_preview,
     render_model_preview,
@@ -1171,6 +1172,7 @@ class PreviewWindow(Gtk.Window):
                 path,
                 temp_dir,
                 generation,
+                source_path,
                 page_count,
                 page_index,
                 zoom,
@@ -1181,8 +1183,8 @@ class PreviewWindow(Gtk.Window):
             )
 
     def finish_pdf_load(
-        self, path, temp_dir, generation, page_count, page_index, zoom, reflowable, image_path,
-        sidecar_path, content_hash,
+        self, path, temp_dir, generation, source_path, page_count, page_index, zoom,
+        reflowable, image_path, sidecar_path, content_hash,
     ):
         if self.preview_is_stale(generation):
             temp_dir.cleanup()
@@ -1196,6 +1198,9 @@ class PreviewWindow(Gtk.Window):
         except Exception as error:
             temp_dir.cleanup()
             self.show_message(f"Не удалось открыть PDF:\n{error}")
+        else:
+            if format_kind(source_path, "") == "markdown":
+                self.show_continuous()
         return False
 
     def finish_pdf_error(self, temp_dir, generation, message):
@@ -1282,39 +1287,42 @@ class PreviewWindow(Gtk.Window):
             self.show_message(f"Не удалось преобразовать документ:\n{message}")
         return False
 
-    def show_html(self, file, mime_type):
+    def show_html(self, file, mime_type, renderer=render_html_to_pdf, format_name="HTML"):
         path = self.local_path(file)
         temp_dir = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-html-")
         generation = self.preview_generation
-        self.show_message("Загрузка HTML…")
+        self.show_message(f"Загрузка {format_name}…")
         try:
             threading.Thread(
                 target=self.convert_html_worker,
-                args=(path, temp_dir, generation, file, mime_type),
+                args=(path, temp_dir, generation, file, mime_type, renderer, format_name),
                 daemon=True,
             ).start()
         except Exception:
             temp_dir.cleanup()
             raise
 
-    def convert_html_worker(self, path, temp_dir, generation, file, mime_type):
+    def convert_html_worker(
+        self, path, temp_dir, generation, file, mime_type, renderer, format_name
+    ):
         try:
-            pdf_path = render_html_to_pdf(path, temp_dir.name)
+            pdf_path = renderer(path, temp_dir.name)
         except Exception as error:
             GLib.idle_add(
-                self.finish_html_error, temp_dir, generation, file, mime_type, str(error)
+                self.finish_html_error,
+                temp_dir, generation, file, mime_type, format_name, str(error),
             )
         else:
             GLib.idle_add(self.finish_converted_pdf, path, pdf_path, temp_dir, generation)
 
-    def finish_html_error(self, temp_dir, generation, file, mime_type, message):
+    def finish_html_error(self, temp_dir, generation, file, mime_type, format_name, message):
         temp_dir.cleanup()
         if not self.preview_is_stale(generation):
-            print(f"Не удалось отрендерить HTML: {message}", file=sys.stderr)
+            print(f"Не удалось отрендерить {format_name}: {message}", file=sys.stderr)
             if file.get_path() is not None:
                 self.start_zoom_load(file.get_path())
             self.show_text(file, mime_type)
-            self.show_status("Nemo Preview — HTML показан как текст")
+            self.show_status(f"Nemo Preview — {format_name} показан как текст")
         return False
 
     def setup_media(self, uri):
@@ -1705,6 +1713,8 @@ class PreviewWindow(Gtk.Window):
                 self.show_pdf(file)
             elif kind == "html":
                 self.show_html(file, mime_type)
+            elif kind == "markdown":
+                self.show_html(file, mime_type, render_markdown_to_pdf, "Markdown")
             elif kind == "ai":
                 self.show_converted_pdf(file, convert_ai_to_pdf, "Преобразование AI…")
             elif kind == "onenote":

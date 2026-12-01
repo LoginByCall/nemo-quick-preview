@@ -40,9 +40,9 @@
 - STL 和 OBJ：通过 trimesh 和 Matplotlib 离屏渲染 3D 几何体。
 - DWG：通过 LibreDWG 转换为 DXF，再通过 ezdxf 以自动比例渲染。
 - OneNote `.one`：通过 Aspose.Note FOSS 在本地转换为 PDF，无需 Microsoft Office，也不发起网络请求。
-- HTML：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示。
+- HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示。
 - TTF、OTF、WOFF 和 WOFF2 字体：名称、字体样式、文本样例和字符。
-- 文本、Markdown 和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。
+- 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。
 - DOC/DOCX、XLS/XLSX、PPT/PPTX、ODF、RTF 和 VSD：由 LibreOffice 将文档转换为临时 PDF。
 - PDF、EPUB、FB2、无 DRM 的 MOBI、XPS 和 CBZ：直接通过 MuPDF 渲染；DjVu 通过 DjVuLibre 和 MuPDF 逐页渲染。
 - 音频：通过 GStreamer 显示封面、标题、艺术家、专辑、时长，并提供暂停和快进/快退。
@@ -61,7 +61,7 @@
 - LibreOffice，用于办公文档、ODF、RTF 和 VSD。
 - `rawpy`/LibRaw，用于 RAW CR2、NEF、ARW 和 DNG。
 - FontTools 和 Brotli，用于字体；WOFF/WOFF2 会被转换为临时 TTF，并由 Fontconfig 为 Pango 注册该字体。
-- WeasyPrint，用于静态 HTML 渲染。
+- Python-Markdown 和 WeasyPrint，用于静态 HTML/Markdown 渲染。
 - ImageMagick，用于 PSD/XCF；Ghostscript，用于 PostScript 版的 AI。
 - trimesh、NumPy 和 Matplotlib，用于 STL/OBJ 的离屏渲染。
 - LibreDWG 和 ezdxf，用于 DWG；如果系统没有 `dwg2dxf`，安装脚本会在用户目录中编译 LibreDWG，这需要 GCC、Make 和 curl。
