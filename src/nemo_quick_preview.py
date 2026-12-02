@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from functools import partial
 
 import gi
 
@@ -629,6 +630,17 @@ class PreviewWindow(Gtk.Window):
         zoom = max(0.25, min(8.0, self.zoom * (1.25 if direction > 0 else 0.8)))
         if zoom == self.zoom:
             return True
+        source_path = (
+            Gio.File.new_for_uri(self.current_uri).get_path()
+            if self.current_uri is not None
+            else None
+        )
+        if (
+            self.pdf_path is not None
+            and source_path is not None
+            and format_kind(source_path, "") == "markdown"
+        ):
+            return self.change_markdown_zoom(zoom)
         if self.pdf_path is not None and self.pdf_reflowable:
             return self.change_ebook_zoom(zoom)
         self.zoom = zoom
@@ -1473,6 +1485,16 @@ class PreviewWindow(Gtk.Window):
             self.pdf_text_document = None
             print(f"Не удалось открыть текстовый слой: {error}", file=sys.stderr)
 
+    def change_markdown_zoom(self, zoom):
+        self.zoom = zoom
+        self.zoom_user_interacted = True
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения масштаба: {error}")
+        self.show_markdown(Gio.File.new_for_uri(self.current_uri))
+        return True
+
     def change_ebook_zoom(self, zoom):
         try:
             with open_document_renderer(self.pdf_path, zoom) as renderer:
@@ -1603,6 +1625,7 @@ class PreviewWindow(Gtk.Window):
             self.show_message(f"Не удалось открыть PDF:\n{error}")
         else:
             if format_kind(source_path, "") == "markdown":
+                self.pdf_reflowable = True
                 self.show_continuous()
         return False
 
@@ -1696,6 +1719,12 @@ class PreviewWindow(Gtk.Window):
         if not self.preview_is_stale(generation):
             self.show_message(f"Не удалось преобразовать документ:\n{message}")
         return False
+
+    def show_markdown(self, file):
+        path = self.local_path(file)
+        _, _, zoom = self.load_zoom(path)
+        renderer = partial(render_markdown_to_pdf, font_scale=zoom)
+        self.show_html(file, "text/markdown", renderer, "Markdown")
 
     def show_html(self, file, mime_type, renderer=render_html_to_pdf, format_name="HTML"):
         path = self.local_path(file)
@@ -2124,7 +2153,7 @@ class PreviewWindow(Gtk.Window):
             elif kind == "html":
                 self.show_html(file, mime_type)
             elif kind == "markdown":
-                self.show_html(file, mime_type, render_markdown_to_pdf, "Markdown")
+                self.show_markdown(file)
             elif kind == "ai":
                 self.show_converted_pdf(file, convert_ai_to_pdf, "Преобразование AI…")
             elif kind == "onenote":

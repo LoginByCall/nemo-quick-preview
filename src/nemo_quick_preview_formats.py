@@ -445,7 +445,7 @@ def render_html_to_pdf(path: str, output_dir: str) -> str:
     return str(output)
 
 
-def render_markdown_to_pdf(path: str, output_dir: str) -> str:
+def render_markdown_to_pdf(path: str, output_dir: str, font_scale: float = 1.0) -> str:
     try:
         from markdown import markdown
         from weasyprint import HTML, URLFetcher
@@ -459,7 +459,7 @@ def render_markdown_to_pdf(path: str, output_dir: str) -> str:
     document = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>
 @page {{ margin: 20mm; }}
-body {{ font-family: sans-serif; line-height: 1.5; }}
+body {{ font-family: sans-serif; font-size: {font_scale * 100}%; line-height: 1.5; }}
 pre {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
 code {{ font-family: monospace; }}
 img {{ max-width: 100%; }}
