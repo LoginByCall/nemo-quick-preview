@@ -13,6 +13,8 @@ install -m 644 "$PROJECT_DIR/src/nemo_quick_preview_formats.py" \
     "$LIB_DIR/nemo_quick_preview_formats.py"
 install -m 644 "$PROJECT_DIR/src/nemo_quick_preview_navigation.py" \
     "$EXTENSION_DIR/nemo_quick_preview_navigation.py"
+install -m 644 "$PROJECT_DIR/src/nemo_quick_preview_clip.py" \
+    "$LIB_DIR/nemo_quick_preview_clip.py"
 
 VENV_DIR="$LIB_DIR/venv"
 if ! "$VENV_DIR/bin/python" -c 'import pymupdf, rawpy, fontTools, brotli, weasyprint, markdown, trimesh, matplotlib, ezdxf, aspose.note, reportlab' >/dev/null 2>&1; then
@@ -60,7 +62,7 @@ SERVICE_TMP="$DBUS_DIR/org.nemo.Preview.service.tmp"
 cat > "$SERVICE_TMP" <<EOF
 [D-BUS Service]
 Name=org.nemo.Preview
-Exec=/usr/bin/env GDK_BACKEND=x11 PATH=$LIBREDWG_DIR/bin:$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$DJVU_DIR/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-} $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
+Exec=/usr/bin/env PATH=$LIBREDWG_DIR/bin:$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$DJVU_DIR/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-} $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
 EOF
 mv "$SERVICE_TMP" "$DBUS_DIR/org.nemo.Preview.service"
 

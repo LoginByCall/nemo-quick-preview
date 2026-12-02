@@ -4,8 +4,10 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -99,6 +101,16 @@ class PreviewWindow(Gtk.Window):
         self.pdf_drawing_area = None
         self.pdf_reflowable = False
         self.pdf_render_lock = threading.Lock()
+        self.pdf_text_document = None
+        self.pdf_page_in_flight = False
+        self.pdf_page_words = {}
+        self.pdf_page_lines = {}
+        self.pdf_selection = None
+        self.pdf_selection_text = ""
+        self.pdf_selecting = False
+        self.pdf_select_origin = None
+        self.pdf_select_current = None
+        self.x11_clip_owner = None
         self.image_drawing_area = None
         self.font_targets = []
         self.zoom = 1.0
@@ -351,6 +363,12 @@ class PreviewWindow(Gtk.Window):
         self.media_seek_step = 1.0
 
     def clear_pdf(self):
+        if self.pdf_text_document is not None:
+            try:
+                self.pdf_text_document.close()
+            except Exception:
+                pass
+            self.pdf_text_document = None
         if self.continuous_page_timeout_id:
             GLib.Source.remove(self.continuous_page_timeout_id)
             self.continuous_page_timeout_id = 0
@@ -369,6 +387,14 @@ class PreviewWindow(Gtk.Window):
         if self.pdf_temp_dir is not None:
             self.pdf_temp_dir.cleanup()
             self.pdf_temp_dir = None
+        self.pdf_page_in_flight = False
+        self.pdf_page_words = {}
+        self.pdf_page_lines = {}
+        self.pdf_selection = None
+        self.pdf_selection_text = ""
+        self.pdf_selecting = False
+        self.pdf_select_origin = None
+        self.pdf_select_current = None
 
     def clear_font(self):
         if self.font_temp_dir is not None:
@@ -448,8 +474,12 @@ class PreviewWindow(Gtk.Window):
 
     def on_canvas_scroll(self, widget, event):
         dx, dy = self.scroll_deltas(event)
+        if dx == 0 and dy == 0:
+            return True
         if self.continuous:
             self.scroll_continuous(dx, dy)
+        elif self.pdf_path is not None:
+            self.scroll_pdf_page(widget, dx, dy)
         else:
             self.image_pan_x -= dx
             self.image_pan_y -= dy
@@ -457,21 +487,69 @@ class PreviewWindow(Gtk.Window):
             widget.queue_draw()
         return True
 
+    def scroll_pdf_page(self, widget, dx, dy):
+        allocation = widget.get_allocation()
+        width = self.image_pixbuf.get_width()
+        height = self.image_pixbuf.get_height()
+        scale = min(allocation.width / width, allocation.height / height) * self.zoom
+        max_x = max(0.0, (width * scale - allocation.width) / 2)
+        max_y = max(0.0, (height * scale - allocation.height) / 2)
+        target_x = max(-max_x, min(max_x, self.image_pan_x - dx))
+        target_y = max(-max_y, min(max_y, self.image_pan_y - dy))
+        moved_x = target_x != self.image_pan_x
+        moved_y = target_y != self.image_pan_y
+        if moved_x or moved_y:
+            self.image_pan_x = target_x
+            self.image_pan_y = target_y
+            widget.queue_draw()
+        if dy and not moved_y:
+            self.change_pdf_page(1 if dy > 0 else -1)
+        elif dx and not moved_x:
+            self.change_pdf_page(1 if dx > 0 else -1)
+
+    @staticmethod
+    def event_button_number(event):
+        button = event.button
+        if isinstance(button, int):
+            return button
+        return getattr(button, "button", 0)
+
     def on_canvas_button_press(self, widget, event):
-        if event.button == 1:
-            self.drag_origin = (event.x, event.y)
+        if self.event_button_number(event) == 1:
+            if self.pdf_path is not None:
+                self.pdf_selecting = True
+                self.pdf_select_origin = (event.x, event.y)
+                self.pdf_select_current = (event.x, event.y)
+                self.pdf_selection = None
+                self.pdf_selection_text = ""
+                widget.queue_draw()
+            else:
+                self.drag_origin = (event.x, event.y)
             return True
         return False
 
     def on_canvas_button_release(self, widget, event):
-        if event.button == 1:
-            self.drag_origin = None
+        if self.event_button_number(event) == 1:
+            if self.pdf_selecting:
+                self.pdf_selecting = False
+                self.finish_pdf_selection(widget, event)
+            else:
+                self.drag_origin = None
             if self.continuous:
                 self.schedule_continuous_page()
             return True
         return False
 
     def on_canvas_motion(self, widget, event):
+        if self.pdf_selecting and event.state & Gdk.ModifierType.BUTTON1_MASK:
+            self.pdf_select_current = (event.x, event.y)
+            origin = self.pdf_select_origin
+            if origin is not None:
+                self.pdf_selection = self.pdf_selection_from_canvas(
+                    widget, origin[0], origin[1], event.x, event.y
+                )
+                widget.queue_draw()
+            return True
         if self.drag_origin is None or not event.state & Gdk.ModifierType.BUTTON1_MASK:
             return False
         x, y = event.x, event.y
@@ -506,6 +584,12 @@ class PreviewWindow(Gtk.Window):
         cairo_context.scale(scale, scale)
         Gdk.cairo_set_source_pixbuf(cairo_context, self.image_pixbuf, 0, 0)
         cairo_context.paint()
+        if self.pdf_path is not None and self.pdf_selection:
+            rect = self.pdf_selection.get(self.pdf_page_index)
+            if rect is not None:
+                self.draw_selection_rects(
+                    cairo_context, self.pdf_page_index, rect, self.image_pixbuf,
+                )
         return False
 
     def display_image(self, pixbuf):
@@ -562,6 +646,42 @@ class PreviewWindow(Gtk.Window):
         else:
             self.show_status(f"Nemo Preview — масштаб: {round(self.zoom * 100)}%")
         return True
+
+    def load_pdf_page_worker(self, page_index, generation):
+        try:
+            output = self.render_pdf_page_file(
+                self.pdf_path,
+                Path(self.pdf_temp_dir.name),
+                page_index,
+                font_scale=self.zoom,
+            )
+        except Exception as error:
+            GLib.idle_add(self.finish_pdf_page_load, generation, page_index, str(error), None)
+        else:
+            GLib.idle_add(self.finish_pdf_page_load, generation, page_index, None, output)
+
+    def finish_pdf_page_load(self, generation, page_index, error_message, output):
+        self.pdf_page_in_flight = False
+        if self.preview_is_stale(generation) or self.pdf_path is None:
+            return False
+        if error_message is not None:
+            self.show_status(f"Nemo Preview — ошибка открытия страницы: {error_message}")
+            return False
+        self.pdf_page_index = page_index
+        self.image_pan_x = 0.0
+        self.image_pan_y = 0.0
+        self.update_title()
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения страницы: {error}")
+        try:
+            self.image_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(output))
+        except Exception as error:
+            self.show_status(f"Nemo Preview — ошибка открытия страницы: {error}")
+            return False
+        self.pdf_drawing_area.queue_draw()
+        return False
 
     def show_image(self, file, uri):
         stream = file.read(None)
@@ -965,8 +1085,266 @@ class PreviewWindow(Gtk.Window):
             cairo_context.scale(width / pixbuf.get_width(), height / pixbuf.get_height())
             Gdk.cairo_set_source_pixbuf(cairo_context, pixbuf, 0, 0)
             cairo_context.paint()
+            if self.pdf_selection:
+                rect = self.pdf_selection.get(page_index)
+                if rect is not None:
+                    self.draw_selection_rects(
+                        cairo_context, page_index, rect, pixbuf,
+                    )
             cairo_context.restore()
         return False
+
+    def clear_pdf_selection(self):
+        self.pdf_selection = None
+        self.pdf_selection_text = ""
+        self.pdf_selecting = False
+        self.pdf_select_origin = None
+        self.pdf_select_current = None
+        if self.pdf_drawing_area is not None:
+            self.pdf_drawing_area.queue_draw()
+
+    def copy_selection_to_clipboard(self):
+        if not self.pdf_selection_text:
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(self.pdf_selection_text, -1)
+        clipboard.store()
+        self.spawn_x11_clipboard_owner(self.pdf_selection_text)
+
+    def spawn_x11_clipboard_owner(self, text):
+        """Запустить X11-владелец буфера (XWayland) под Wayland-сессией.
+
+        Выделение GTK3 под Wayland ненадёжно: вставка скопированного
+        текста в другие приложения часто не срабатывает. X11-приложения
+        получают текст через X11-выделение CLIPBOARD.
+        """
+        display = Gdk.Display.get_default()
+        if display is None or not display.get_name().startswith("wayland"):
+            return
+        if not os.environ.get("DISPLAY"):
+            return
+        helper = Path(__file__).resolve().with_name("nemo_quick_preview_clip.py")
+        if not helper.exists():
+            return
+        if self.x11_clip_owner is not None:
+            self.x11_clip_owner.terminate()
+            self.x11_clip_owner = None
+        try:
+            self.x11_clip_owner = subprocess.Popen(
+                [sys.executable, str(helper), "--text", text],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            self.x11_clip_owner = None
+
+    def finish_pdf_selection(self, widget, event):
+        origin = self.pdf_select_origin or (event.x, event.y)
+        current = self.pdf_select_current or (event.x, event.y)
+        if abs(current[0] - origin[0]) < 2 and abs(current[1] - origin[1]) < 2:
+            self.clear_pdf_selection()
+            return
+        selection = self.pdf_selection_from_canvas(
+            widget, origin[0], origin[1], current[0], current[1]
+        )
+        if not selection:
+            self.clear_pdf_selection()
+            return
+        text = self.pdf_selection_text_for(selection)
+        if text:
+            self.pdf_selection = selection
+            self.pdf_selection_text = text
+            self.copy_selection_to_clipboard()
+            self.show_status(f"Nemo Preview — скопировано {len(text)} символов")
+        else:
+            self.clear_pdf_selection()
+            if not any(self.load_pdf_page_words(page) for page in selection):
+                self.show_status("Nemo Preview — текстовый слой не найден")
+
+    def pdf_page_size_pt(self, page_index):
+        renderer = self.pdf_text_document
+        if renderer is None:
+            return 0.0, 0.0
+        sizes = getattr(renderer, "page_sizes", None)
+        if sizes and page_index < len(sizes):
+            return sizes[page_index]
+        page_rect = getattr(renderer, "page_rect", None)
+        if page_rect is not None and self.pdf_temp_dir is not None:
+            try:
+                size = page_rect(page_index, Path(self.pdf_temp_dir.name))
+            except Exception:
+                size = None
+            if size is not None:
+                return size
+        return 0.0, 0.0
+
+    def load_pdf_page_words(self, page_index):
+        cached = self.pdf_page_words.get(page_index)
+        if cached is not None:
+            return cached
+        renderer = self.pdf_text_document
+        words = []
+        if renderer is not None and self.pdf_temp_dir is not None:
+            try:
+                words = renderer.page_words(page_index, Path(self.pdf_temp_dir.name))
+            except Exception as error:
+                print(f"Не удалось получить текст страницы {page_index + 1}: {error}", file=sys.stderr)
+        self.pdf_page_words[page_index] = list(words)
+        return self.pdf_page_words[page_index]
+
+    def load_pdf_page_lines(self, page_index):
+        lines = self.pdf_page_lines.get(page_index)
+        if lines is not None:
+            return lines
+        grouped = {}
+        for x0, y0, x1, y1, word, block_no, line_no, _ in self.load_pdf_page_words(page_index):
+            grouped.setdefault((block_no, line_no), []).append((x0, y0, x1, y1, word))
+        lines = []
+        for words in grouped.values():
+            lines.append((
+                (
+                    min(word[0] for word in words),
+                    min(word[1] for word in words),
+                    max(word[2] for word in words),
+                    max(word[3] for word in words),
+                ),
+                words,
+            ))
+        self.pdf_page_lines[page_index] = lines
+        return lines
+
+    def pdf_selection_from_canvas(self, widget, x0, y0, x1, y1):
+        left = min(x0, x1)
+        top = min(y0, y1)
+        right = max(x0, x1)
+        bottom = max(y0, y1)
+        allocation = widget.get_allocation()
+        pages = []
+        if self.continuous:
+            for page_index, (y, width, height) in enumerate(self.continuous_layout):
+                if width <= 0 or height <= 0:
+                    continue
+                tx = (allocation.width - width) / 2 + self.continuous_offset_x
+                ty = y - self.continuous_offset_y
+                if min(right, tx + width) <= max(left, tx):
+                    continue
+                if min(bottom, ty + height) <= max(top, ty):
+                    continue
+                page_w, page_h = self.pdf_page_size_pt(page_index)
+                if page_w > 0 and page_h > 0:
+                    pages.append((page_index, tx, ty, width, height, page_w, page_h))
+        elif self.pdf_drawing_area is not None and self.image_pixbuf is not None:
+            pixbuf_w = self.image_pixbuf.get_width()
+            pixbuf_h = self.image_pixbuf.get_height()
+            scale = min(allocation.width / pixbuf_w, allocation.height / pixbuf_h) * self.zoom
+            if pixbuf_w > 0 and pixbuf_h > 0 and scale > 0:
+                width = pixbuf_w * scale
+                height = pixbuf_h * scale
+                tx = (allocation.width - width) / 2 + self.image_pan_x
+                ty = (allocation.height - height) / 2 + self.image_pan_y
+                if min(right, tx + width) > max(left, tx) and min(bottom, ty + height) > max(top, ty):
+                    page_w, page_h = self.pdf_page_size_pt(self.pdf_page_index)
+                    if page_w > 0 and page_h > 0:
+                        pages.append((
+                            self.pdf_page_index, tx, ty, width, height, page_w, page_h,
+                        ))
+        if not pages:
+            return {}
+
+        forward = y1 > y0 or (y1 == y0 and x1 >= x0)
+        start = (x0, y0) if forward else (x1, y1)
+        end = (x1, y1) if forward else (x0, y0)
+        selection = {}
+        for position, (page_index, tx, ty, width, height, page_w, page_h) in enumerate(pages):
+            def pdf_point(point):
+                return (
+                    min(page_w, max(0.0, (point[0] - tx) / width * page_w)),
+                    min(page_h, max(0.0, (point[1] - ty) / height * page_h)),
+                )
+
+            page_start = pdf_point(start)
+            page_end = pdf_point(end)
+            if len(pages) > 1:
+                if position == 0:
+                    page_end = (page_w, page_h)
+                elif position == len(pages) - 1:
+                    page_start = (0.0, 0.0)
+                else:
+                    page_start = (0.0, 0.0)
+                    page_end = (page_w, page_h)
+            selection[page_index] = (page_start, page_end)
+        return selection
+
+    def pdf_selected_lines(self, page_index, points):
+        (start_x, start_y), (end_x, end_y) = points
+        lines = self.load_pdf_page_lines(page_index)
+        if not lines:
+            return []
+
+        def nearest_line(point):
+            x, y = point
+            def distance(item):
+                bbox, _ = item[1]
+                dx = max(bbox[0] - x, 0, x - bbox[2])
+                dy = max(bbox[1] - y, 0, y - bbox[3])
+                return dx * dx + dy * dy
+            return min(enumerate(lines), key=distance)[0]
+
+        start_index = nearest_line((start_x, start_y))
+        end_index = nearest_line((end_x, end_y))
+        if start_index > end_index or (start_index == end_index and start_x > end_x):
+            start_index, end_index = end_index, start_index
+            start_x, end_x = end_x, start_x
+
+        selected_lines = []
+        for line_index in range(start_index, end_index + 1):
+            words = lines[line_index][1]
+            if start_index == end_index:
+                left, right = sorted((start_x, end_x))
+                selected = [
+                    word for word in words
+                    if not (word[2] < left or word[0] > right)
+                ]
+            elif line_index == start_index:
+                selected = [word for word in words if word[2] >= start_x]
+            elif line_index == end_index:
+                selected = [word for word in words if word[0] <= end_x]
+            else:
+                selected = list(words)
+            if selected:
+                selected_lines.append(selected)
+        return selected_lines
+
+    def pdf_selection_text_for(self, selection):
+        parts = []
+        for page_index in sorted(selection):
+            selected_lines = self.pdf_selected_lines(page_index, selection[page_index])
+            if selected_lines:
+                parts.append("\n".join(
+                    " ".join(word for _, _, _, _, word in words)
+                    for words in selected_lines
+                ))
+        return "\n".join(parts)
+
+    def draw_selection_rects(self, cairo_context, page_index, points, pixbuf):
+        page_w, page_h = self.pdf_page_size_pt(page_index)
+        if page_w <= 0 or page_h <= 0:
+            return
+        to_x = pixbuf.get_width() / page_w
+        to_y = pixbuf.get_height() / page_h
+        cairo_context.save()
+        cairo_context.set_source_rgba(0.2, 0.4, 0.95, 0.35)
+        for words in self.pdf_selected_lines(page_index, points):
+            for x0, y0, x1, y1, _ in words:
+                cairo_context.rectangle(
+                    x0 * to_x,
+                    y0 * to_y,
+                    (x1 - x0) * to_x,
+                    (y1 - y0) * to_y,
+                )
+        cairo_context.fill()
+        cairo_context.restore()
 
     def scroll_continuous(self, dx, dy, save=True):
         widget = self.pdf_drawing_area
@@ -1033,6 +1411,7 @@ class PreviewWindow(Gtk.Window):
         self.continuous_pixbufs = {}
         self.continuous_layout = []
         self.continuous_layout_width = 0
+        self.clear_pdf_selection()
         try:
             self.image_pixbuf = self.render_pdf_page(
                 self.pdf_path, Path(self.pdf_temp_dir.name), self.pdf_page_index
@@ -1063,6 +1442,7 @@ class PreviewWindow(Gtk.Window):
         self.continuous_layout_width = 0
         self.continuous_offset_x = 0.0
         self.continuous_offset_y = 0.0
+        self.clear_pdf_selection()
         image = self.create_image_canvas()
         self.swap_content(image)
         self.pdf_drawing_area = image
@@ -1079,6 +1459,19 @@ class PreviewWindow(Gtk.Window):
         else:
             self.show_continuous()
         return True
+
+    def replace_pdf_text_document(self, zoom):
+        if self.pdf_text_document is not None:
+            try:
+                self.pdf_text_document.close()
+            except Exception:
+                pass
+            self.pdf_text_document = None
+        try:
+            self.pdf_text_document = open_document_renderer(self.pdf_path, zoom)
+        except Exception as error:
+            self.pdf_text_document = None
+            print(f"Не удалось открыть текстовый слой: {error}", file=sys.stderr)
 
     def change_ebook_zoom(self, zoom):
         try:
@@ -1103,6 +1496,11 @@ class PreviewWindow(Gtk.Window):
         self.pdf_page_count = page_count
         self.pdf_page_index = page_index
         self.image_pixbuf = pixbuf
+        if self.pdf_reflowable:
+            self.replace_pdf_text_document(zoom)
+            self.pdf_page_words = {}
+            self.pdf_page_lines = {}
+            self.clear_pdf_selection()
         if self.continuous:
             self.continuous_page_sizes = page_sizes
             self.continuous_pixbufs = {}
@@ -1127,19 +1525,19 @@ class PreviewWindow(Gtk.Window):
         if self.continuous:
             self.scroll_continuous_to_page(page_index)
             return
-        try:
-            pixbuf = self.render_pdf_page(self.pdf_path, Path(self.pdf_temp_dir.name), page_index)
-        except Exception as error:
-            self.show_message(f"Не удалось открыть страницу PDF:\n{error}")
+        self.clear_pdf_selection()
+        if self.pdf_page_in_flight:
             return
-        self.pdf_page_index = page_index
-        self.image_pixbuf = pixbuf
-        self.update_title()
-        self.pdf_drawing_area.queue_draw()
+        self.pdf_page_in_flight = True
+        generation = self.preview_generation
         try:
-            self.save_pdf_position()
-        except OSError as error:
-            self.show_status(f"Nemo Preview — ошибка сохранения страницы: {error}")
+            threading.Thread(
+                target=self.load_pdf_page_worker,
+                args=(page_index, generation),
+                daemon=True,
+            ).start()
+        except Exception:
+            self.pdf_page_in_flight = False
 
     def show_pdf_path(self, path, temp_dir, source_path):
         generation = self.preview_generation
@@ -1155,6 +1553,7 @@ class PreviewWindow(Gtk.Window):
             raise
 
     def load_pdf_worker(self, path, temp_dir, source_path, generation):
+        text_document = None
         try:
             sidecar_path, content_hash, page_index, zoom = self.load_pdf_position(source_path)
             with open_document_renderer(path, zoom) as renderer:
@@ -1164,6 +1563,7 @@ class PreviewWindow(Gtk.Window):
                 image_path = self.render_pdf_page_file(
                     path, Path(temp_dir.name), page_index, renderer=renderer, font_scale=zoom
                 )
+            text_document = open_document_renderer(path, zoom)
         except Exception as error:
             GLib.idle_add(self.finish_pdf_error, temp_dir, generation, str(error))
         else:
@@ -1180,20 +1580,23 @@ class PreviewWindow(Gtk.Window):
                 image_path,
                 sidecar_path,
                 content_hash,
+                text_document,
             )
 
     def finish_pdf_load(
         self, path, temp_dir, generation, source_path, page_count, page_index, zoom,
-        reflowable, image_path, sidecar_path, content_hash,
+        reflowable, image_path, sidecar_path, content_hash, text_document,
     ):
         if self.preview_is_stale(generation):
+            if text_document is not None:
+                text_document.close()
             temp_dir.cleanup()
             return False
         try:
             pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(image_path))
             self.display_pdf(
                 path, temp_dir, page_count, page_index, zoom, reflowable, pixbuf,
-                sidecar_path, content_hash
+                sidecar_path, content_hash, text_document
             )
         except Exception as error:
             temp_dir.cleanup()
@@ -1211,7 +1614,7 @@ class PreviewWindow(Gtk.Window):
 
     def display_pdf(
         self, path, temp_dir, page_count, page_index, zoom, reflowable, pixbuf,
-        sidecar_path, content_hash
+        sidecar_path, content_hash, text_document
     ):
         image = self.create_image_canvas()
         self.replace_content(image)
@@ -1226,8 +1629,15 @@ class PreviewWindow(Gtk.Window):
         self.pdf_drawing_area = image
         self.image_pixbuf = pixbuf
         self.image_drawing_area = image
+        self.pdf_text_document = text_document
+        self.pdf_page_words = {}
+        self.pdf_page_lines = {}
+        self.pdf_selection = None
+        self.pdf_selection_text = ""
+        self.pdf_selecting = False
+        self.pdf_select_origin = None
+        self.pdf_select_current = None
         self.update_title()
-
         screen_width, screen_height = self.monitor_size()
         scale = min(
             int(screen_width * 0.8) / pixbuf.get_width(),
@@ -1827,6 +2237,23 @@ class PreviewWindow(Gtk.Window):
             event.hardware_keycode == 40 or event.keyval in (Gdk.KEY_d, Gdk.KEY_D)
         ):
             self.reset_saved_settings()
+            return True
+        if (
+            control_pressed
+            and not shift_pressed
+            and self.pdf_selection is not None
+            and self.pdf_selection_text
+            and event.keyval in (
+                Gdk.KEY_c,
+                Gdk.KEY_C,
+                Gdk.KEY_Cyrillic_ka,
+                Gdk.KEY_Cyrillic_KA,
+            )
+        ):
+            self.copy_selection_to_clipboard()
+            self.show_status(
+                f"Nemo Preview — в буфере {len(self.pdf_selection_text)} символов"
+            )
             return True
         if control_pressed and event.keyval in (
             Gdk.KEY_minus,

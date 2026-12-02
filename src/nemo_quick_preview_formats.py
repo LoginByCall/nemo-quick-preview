@@ -105,12 +105,20 @@ class DocumentRenderer:
                 f"Не удалось отрендерить страницу {page_index + 1}: {exc}"
             ) from exc
 
+    def page_words(self, page_index: int, cache_dir: Path):
+        try:
+            page = self.document.load_page(page_index)
+            return list(page.get_text("words"))
+        except Exception:
+            return []
+
 
 class DjvuRenderer:
     def __init__(self, path: str):
         self.path = path
         self.is_reflowable = False
         self.page_sizes = None
+        self._page_rects = {}
         result = _run_conversion(
             ["djvused", path, "-e", "n"], Path(path), "djvulibre-bin"
         )
@@ -143,6 +151,36 @@ class DjvuRenderer:
             )
             with DocumentRenderer(str(pdf_path)) as renderer:
                 renderer.render_page(0, output, max_dimension)
+
+    def _page_pdf(self, page_index: int, cache_dir: Path) -> Path:
+        pdf_path = cache_dir / f"page-{page_index + 1}.pdf"
+        if not pdf_path.exists():
+            _run_conversion(
+                [
+                    "ddjvu", "-format=pdf", f"-page={page_index + 1}",
+                    self.path, str(pdf_path),
+                ],
+                Path(self.path),
+                "djvulibre-bin",
+            )
+        return pdf_path
+
+    def page_words(self, page_index: int, cache_dir: Path):
+        if pymupdf is None:
+            return []
+        try:
+            with pymupdf.open(str(self._page_pdf(page_index, cache_dir))) as document:
+                page = document.load_page(0)
+                rect = page.rect
+                self._page_rects[page_index] = (rect.width, rect.height)
+                return list(page.get_text("words"))
+        except Exception:
+            return []
+
+    def page_rect(self, page_index: int, cache_dir: Path):
+        if page_index not in self._page_rects:
+            self.page_words(page_index, cache_dir)
+        return self._page_rects.get(page_index)
 
 
 def open_document_renderer(path: str, font_scale: float = 1.0):

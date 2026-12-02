@@ -129,7 +129,7 @@ Nemo-preview/
 - Le HTML est rendu par WeasyPrint dans un thread d'arrière-plan. JavaScript n'est pas exécuté et les ressources HTTP/HTTPS/FTP sont bloquées ; en cas d'erreur, l'ancien aperçu textuel est rouvert. Les AI compatibles PDF sont ouverts par MuPDF, les AI PostScript sont convertis par Ghostscript. Les PSD/XCF et STL/OBJ sont rendus en PNG temporaires via ImageMagick et Matplotlib Agg respectivement.
 - OneNote est converti en PDF temporaire par Aspose.Note FOSS et utilise le moteur page par page commun avec mémorisation de la position. Le DWG est converti en DXF par LibreDWG dans un thread d'arrière-plan et rendu par ezdxf via Matplotlib Agg avec mise à l'échelle automatique du modelspace.
 - Les ZIP/TAR sont lus via `zipfile`/`tarfile`, les 7z/ISO/CAB via `7z l -slt`, les RAR via 7z avec repli sur `unrar lt` ; le contenu des éléments n'est pas extrait.
-- Le service est lancé avec `GDK_BACKEND=x11`. Cela est nécessaire pour conserver la position absolue de la fenêtre : Wayland ne fournit pas cette possibilité à l'application. Un XWayland en fonctionnement est requis.
+- Le service utilise le backend graphique de la session (Wayland si la session est sous Wayland). Sous Wayland, la position absolue de la fenêtre n'est pas sauvegardée (seule la taille l'est). Pour que le collage dans les applications X11 fonctionne de façon fiable, le texte copié est également placé dans le presse-papiers X11 (XWayland) ; un XWayland en fonctionnement est requis.
 
 ## Limitations
 

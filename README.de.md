@@ -129,7 +129,7 @@ Nemo-preview/
 - HTML wird von WeasyPrint in einem Hintergrund-Thread gerendert. JavaScript wird nicht ausgeführt, HTTP/HTTPS/FTP-Ressourcen werden blockiert; im Fehlerfall wird die bisherige Textvorschau geöffnet. PDF-kompatibles AI wird von MuPDF geöffnet, PostScript-AI wird von Ghostscript konvertiert. PSD/XCF und STL/OBJ werden über ImageMagick bzw. Matplotlib Agg in temporäre PNG-Dateien gerendert.
 - OneNote wird von Aspose.Note FOSS in ein temporäres PDF konvertiert und verwendet den gemeinsamen seitenweisen Renderer mit Positionsspeicherung. DWG wird in einem Hintergrund-Thread von LibreDWG in DXF konvertiert und von ezdxf über Matplotlib Agg mit automatischem Modelspace-Maßstab gerendert.
 - ZIP/TAR wird über `zipfile`/`tarfile` gelesen, 7z/ISO/CAB über `7z l -slt`, RAR über 7z mit Fallback auf `unrar lt`; der Inhalt der Einträge wird nicht extrahiert.
-- Der Dienst wird mit `GDK_BACKEND=x11` gestartet. Das ist erforderlich, um die absolute Fensterposition zu speichern: Wayland stellt einer Anwendung keine solche Möglichkeit bereit. Ein laufendes XWayland wird vorausgesetzt.
+- Der Dienst nutzt das Grafik-Backend der Sitzung (Wayland, falls die Sitzung auf Wayland läuft). Unter Wayland wird die absolute Fensterposition nicht gespeichert (nur die Größe). Damit Einfügen in X11-Anwendungen zuverlässig funktioniert, wird der kopierte Text zusätzlich in die X11-Zwischenablage (XWayland) gelegt; ein laufendes XWayland wird vorausgesetzt.
 
 ## Einschränkungen
 
