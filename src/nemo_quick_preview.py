@@ -32,12 +32,17 @@ from nemo_quick_preview_formats import (
     open_document_renderer,
     cancel_conversions,
     convert_to_pdf,
+    convert_sheet,
     convert_ai_to_pdf,
     convert_onenote_to_pdf,
     format_kind,
     list_archive,
+    is_number,
+    is_spreadsheet,
+    open_workbook,
     prepare_font,
     read_text,
+    read_table,
     register_font,
     render_html_to_pdf,
     render_markdown_to_pdf,
@@ -71,7 +76,32 @@ BUS_XML = """
 
 CONTINUOUS_MARGIN = 2
 PAGE_CACHE_MARGIN = 16
-ARCHIVE_ROWS_PER_SLICE = 2000
+ROWS_PER_SLICE = 2000
+
+
+class Workbook:
+    """The sheets of an open spreadsheet and the PDFs the viewed ones were converted to."""
+
+    def __init__(self, path, source, names, directory):
+        self.path = path            # the file the user chose: settings and page limits are keyed to it
+        self.source = source        # the file its sheets are exported from
+        self.names = names          # the sheets that are not hidden
+        self.directory = directory  # TemporaryDirectory for the converted sheets and their pages
+        self.pdfs = {}              # sheet index -> converted PDF
+        self.pages = {}             # sheet index -> the page the viewer left the sheet at
+        self.active = 0
+        self.pending = None         # the sheet being converted for the viewer, if any
+        self.request = 0            # the sheet conversion asked for last
+        self.switched = False       # whether the viewer moved to another sheet
+
+    @property
+    def has_tabs(self):
+        return len(self.names) > 1
+
+    @property
+    def current(self):
+        """The sheet the viewer is on: the one it is switching to, while it is being converted."""
+        return self.active if self.pending is None else self.pending
 
 
 class PreviewWindow(Gtk.Window):
@@ -106,6 +136,8 @@ class PreviewWindow(Gtk.Window):
         self.pdf_sidecar_path = None
         self.pdf_content_hash = None
         self.pdf_temp_dir = None
+        self.workbook = None
+        self.sheet_tabs = []
         self.font_temp_dir = None
         self.pdf_drawing_area = None
         self.pdf_reflowable = False
@@ -157,7 +189,15 @@ class PreviewWindow(Gtk.Window):
         self.set_default_size(800, 600)
 
         self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.add(self.content)
+        self.sheet_bar = Gtk.Box(spacing=2)
+        self.sheet_scroller = Gtk.ScrolledWindow()
+        self.sheet_scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self.sheet_scroller.add(self.sheet_bar)
+        self.sheet_scroller.set_no_show_all(True)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.pack_start(self.content, True, True, 0)
+        root.pack_end(self.sheet_scroller, False, False, 0)
+        self.add(root)
         self.connect("key-press-event", self.on_key_press)
         self.connect("key-release-event", self.on_key_release)
         self.connect("focus-out-event", self.on_focus_out)
@@ -217,6 +257,8 @@ class PreviewWindow(Gtk.Window):
 
     def update_title(self):
         title = self.file_title
+        if self.workbook is not None and self.workbook.has_tabs:
+            title += f" — {self.workbook.names[self.workbook.active]}"
         if self.pdf_path is not None and self.pdf_page_count:
             title += f" — {self.pdf_page_index + 1}/{self.pdf_page_count}"
         self.set_title(title)
@@ -909,31 +951,18 @@ class PreviewWindow(Gtk.Window):
     def display_archive(self, generation, entries):
         if self.preview_is_stale(generation):
             return False
-        model = Gtk.ListStore(str, str, str)
-        if self.fill_archive_model(generation, model, entries):
-            self.show_archive_tree(model, len(entries))
+        self.fill_in_slices(
+            generation, Gtk.ListStore(str, str, str), entries,
+            partial(self.archive_row, entries), self.show_archive_tree,
+        )
         return False
 
-    def fill_archive_model(self, generation, model, entries, start=0):
-        """Append one slice of rows; True once the model is complete."""
-        if self.preview_is_stale(generation):
-            return False
-        end = min(len(entries), start + ARCHIVE_ROWS_PER_SLICE)
-        for entry in entries[start:end]:
-            size = "Папка" if entry.is_directory else self.format_size(entry.size)
-            model.append((entry.name, size, entry.modified))
-        if end < len(entries):
-            GLib.idle_add(self.finish_archive_model, generation, model, entries, end)
-        return end >= len(entries)
+    def archive_row(self, entries, index):
+        entry = entries[index]
+        size = "Папка" if entry.is_directory else self.format_size(entry.size)
+        return (entry.name, size, entry.modified)
 
-    def finish_archive_model(self, generation, model, entries, start):
-        # Rows go into the model in slices and before the tree view exists: a view that is
-        # already listening redoes its layout for every portion, which made filling slow.
-        if self.fill_archive_model(generation, model, entries, start):
-            self.show_archive_tree(model, len(entries))
-        return False
-
-    def show_archive_tree(self, model, count):
+    def show_archive_tree(self, model):
         tree = Gtk.TreeView(model=model)
         tree.set_can_focus(False)
         font_targets = []
@@ -946,15 +975,109 @@ class PreviewWindow(Gtk.Window):
             if column == 1:
                 renderer.set_property("xalign", 1.0)
             tree.append_column(column_widget)
+        self.show_tree(
+            tree, font_targets, f"Элементов: {len(model)}. Архив не распаковывается.", (850, 600)
+        )
+
+    def show_table(self, file):
+        data = read_table(self.local_path(file))
+        width = max((len(row) for row in data.rows), default=0)
+        # A row number, then the text and the alignment of every cell.
+        model = Gtk.ListStore(*([str] + [str, float] * width))
+        longest = self.longest_cells(data.rows, width)
+        self.fill_in_slices(
+            self.preview_generation, model, data.rows,
+            partial(self.table_row, data.rows, width),
+            partial(self.show_table_tree, width=width, longest=longest, truncated=data.truncated),
+        )
+
+    def table_row(self, rows, width, index):
+        row = rows[index] + [""] * (width - len(rows[index]))
+        values = [str(index + 1)]
+        for cell in row:
+            values += [cell, 1.0 if is_number(cell) else 0.0]
+        return values
+
+    @staticmethod
+    def column_letter(index):
+        """Spreadsheet column name: 0 → A, 25 → Z, 26 → AA."""
+        letter = ""
+        index += 1
+        while index:
+            index, digit = divmod(index - 1, 26)
+            letter = chr(65 + digit) + letter
+        return letter
+
+    @staticmethod
+    def longest_cells(rows, width):
+        """The longest cell of every column: a column is sized to fit it."""
+        return [
+            max((row[column] for row in rows if len(row) > column), key=len, default="")
+            for column in range(width)
+        ]
+
+    def show_table_tree(self, model, width, longest, truncated):
+        tree = Gtk.TreeView(model=model)
+        tree.set_can_focus(False)
+        tree.set_rules_hint(True)
+        tree.set_grid_lines(Gtk.TreeViewGridLines.VERTICAL)
+        numbers = Gtk.CellRendererText(xalign=1.0)
+        tree.append_column(Gtk.TreeViewColumn("#", numbers, text=0))
+        font_targets = [(numbers, Pango.FontDescription("Sans"), 12)]
+        for column in range(width):
+            renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
+            font_targets.append((renderer, Pango.FontDescription("Sans"), 12))
+            widget = Gtk.TreeViewColumn(
+                self.column_letter(column), renderer, text=1 + 2 * column, xalign=2 + 2 * column
+            )
+            widget.set_resizable(True)
+            tree.append_column(widget)
+        self.fit_table_columns(tree, longest)
+        rows = len(model)
+        note = f"Строк: {rows}"
+        if truncated:
+            note = f"Показаны строки 1–{rows} (первый 1 МиБ); остаток файла не загружен"
+        self.show_tree(tree, font_targets, note, (900, 700))
+
+    def fit_table_columns(self, tree, longest):
+        """Size columns to their widest cell: GTK alone keeps them as narrow as their titles."""
+        layout = tree.create_pango_layout("")
+        font = Pango.FontDescription("Sans")
+        font.set_size(round(12 * self.zoom * Pango.SCALE))
+        layout.set_font_description(font)
+        number_column, *cell_columns = tree.get_columns()
+        layout.set_text(str(len(tree.get_model())))
+        number_column.set_min_width(layout.get_pixel_size()[0] + 26)
+        for widget, text in zip(cell_columns, longest):
+            layout.set_text(text)
+            widget.set_min_width(min(420, layout.get_pixel_size()[0] + 26))
+
+    def fill_in_slices(self, generation, model, items, row_of, done, start=0):
+        """Append rows in slices so the window keeps reacting; shows the tree once complete."""
+        # The rows go into the model before the tree view exists: a view that is already
+        # listening redoes its layout for every portion, which made filling slow.
+        if self.preview_is_stale(generation):
+            return
+        end = min(len(items), start + ROWS_PER_SLICE)
+        for index in range(start, end):
+            model.append(row_of(index))
+        if end < len(items):
+            GLib.idle_add(self.finish_fill, generation, model, items, row_of, done, end)
+        else:
+            done(model)
+
+    def finish_fill(self, generation, model, items, row_of, done, start):
+        self.fill_in_slices(generation, model, items, row_of, done, start)
+        return False
+
+    def show_tree(self, tree, font_targets, status_text, size):
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scrolled.add(tree)
 
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         container.pack_start(scrolled, True, True, 0)
-        status = Gtk.Label(
-            label=f"Элементов: {count}. Архив не распаковывается.", xalign=0
-        )
+        status = Gtk.Label(label=status_text, xalign=0)
         status.get_style_context().add_class("preview-status")
         font_targets.append((status, Pango.FontDescription("Sans"), 10))
         container.pack_start(status, False, False, 0)
@@ -962,7 +1085,7 @@ class PreviewWindow(Gtk.Window):
         self.font_targets = font_targets
         self.apply_font_zoom()
         self.update_title()
-        self.present_preview(850, 600)
+        self.present_preview(*size)
 
     def pdf_page_renderer(self, path, font_scale):
         """Document shared by page renders and text selection; call under the render lock."""
@@ -1110,11 +1233,10 @@ class PreviewWindow(Gtk.Window):
         return sidecar_path, content_hash, page - 1, zoom
 
     def save_pdf_position(self):
-        self.save_sidecar(
-            self.pdf_sidecar_path,
-            self.pdf_content_hash,
-            {"page": self.pdf_page_index + 1, "zoom": round(self.zoom, 3)},
-        )
+        values = {"page": self.pdf_page_index + 1, "zoom": round(self.zoom, 3)}
+        if self.workbook is not None:
+            values["sheet"] = self.workbook.active
+        self.save_sidecar(self.pdf_sidecar_path, self.pdf_content_hash, values)
 
     def load_media_position(self, source_path):
         sidecar_path, content_hash, data = self.load_sidecar(source_path)
@@ -1703,23 +1825,26 @@ class PreviewWindow(Gtk.Window):
         except Exception:
             self.pdf_page_in_flight = False
 
-    def show_pdf_path(self, path, temp_dir, source_path):
+    def show_pdf_path(self, path, temp_dir, source_path, page=None, message="Загрузка PDF…"):
         generation = self.preview_generation
-        self.show_message("Загрузка PDF…")
+        if message:
+            self.show_message(message)
         try:
             threading.Thread(
                 target=self.load_pdf_worker,
-                args=(path, temp_dir, source_path, generation),
+                args=(path, temp_dir, source_path, generation, page),
                 daemon=True,
             ).start()
         except Exception:
             temp_dir.cleanup()
             raise
 
-    def load_pdf_worker(self, path, temp_dir, source_path, generation):
+    def load_pdf_worker(self, path, temp_dir, source_path, generation, page=None):
         text_document = None
         try:
             sidecar_path, content_hash, page_index, zoom = self.load_pdf_position(source_path)
+            if page is not None:
+                page_index = page
             text_document = open_document_renderer(path, zoom)
             page_count = text_document.page_count
             reflowable = text_document.is_reflowable
@@ -1767,13 +1892,22 @@ class PreviewWindow(Gtk.Window):
             temp_dir.cleanup()
             self.show_message(f"Не удалось открыть PDF:\n{error}")
         else:
+            tabs = self.workbook is not None and self.workbook.has_tabs
+            if tabs:
+                self.show_sheet_tabs()
             if format_kind(source_path, "") == "markdown":
                 self.pdf_reflowable = True
                 self.show_continuous()
             elif self.pdf_page_count == (spreadsheet_page_limit(source_path) or 0):
+                part = "листа" if tabs else "таблицы"
                 self.show_status(
-                    f"Nemo Preview — показаны первые {self.pdf_page_count} страниц таблицы"
+                    f"Nemo Preview — показаны первые {self.pdf_page_count} страниц {part}"
                 )
+            if tabs and self.workbook.switched:
+                try:
+                    self.save_pdf_position()
+                except OSError as error:
+                    self.show_status(f"Nemo Preview — ошибка сохранения листа: {error}")
         return False
 
     def finish_pdf_error(self, temp_dir, generation, message):
@@ -1867,6 +2001,148 @@ class PreviewWindow(Gtk.Window):
         if not self.preview_is_stale(generation):
             self.show_message(f"Не удалось преобразовать документ:\n{message}")
         return False
+
+    def show_workbook(self, file):
+        path = self.local_path(file)
+        directory = tempfile.TemporaryDirectory(prefix="nemo-quick-preview-sheets-")
+        generation = self.preview_generation
+        self.show_message("Преобразование документа в PDF…")
+        try:
+            threading.Thread(
+                target=self.load_workbook_worker, args=(path, directory, generation), daemon=True
+            ).start()
+        except Exception:
+            directory.cleanup()
+            raise
+
+    def load_workbook_worker(self, path, directory, generation):
+        try:
+            source, names = open_workbook(path, directory.name)
+            workbook = Workbook(path, source, names, directory)
+            workbook.active = self.sidecar_sheet(self.load_sidecar(path)[2], len(names))
+            if workbook.has_tabs:
+                workbook.pdfs[workbook.active] = convert_sheet(
+                    source, workbook.active, directory.name
+                )
+            else:
+                workbook.pdfs[0] = convert_to_pdf(path, directory.name)
+        except Exception as error:
+            GLib.idle_add(self.finish_conversion_error, directory, generation, str(error))
+        else:
+            GLib.idle_add(self.finish_workbook, workbook, generation)
+
+    @staticmethod
+    def sidecar_sheet(data, sheet_count):
+        sheet = data.get("sheet", 0)
+        return sheet if type(sheet) is int and 0 <= sheet < sheet_count else 0
+
+    def finish_workbook(self, workbook, generation):
+        if self.preview_is_stale(generation):
+            workbook.directory.cleanup()
+            return False
+        self.workbook = workbook
+        self.display_sheet(workbook.active)
+        return False
+
+    def display_sheet(self, index):
+        """Show a converted sheet of the workbook, at the page the viewer left it."""
+        workbook = self.workbook
+        if self.pdf_path is not None:
+            workbook.pages[workbook.active] = self.pdf_page_index
+            workbook.switched = True
+        workbook.active = index
+        workbook.pending = None
+        # The load of the sheet shown before may still be running: it belongs to the old sheet now.
+        self.preview_generation += 1
+        pages = tempfile.TemporaryDirectory(prefix="pages-", dir=workbook.directory.name)
+        self.show_pdf_path(
+            workbook.pdfs[index], pages, workbook.path, page=workbook.pages.get(index), message=None
+        )
+
+    def select_sheet(self, index):
+        """Show another sheet of the workbook, converting it first when it was not viewed yet."""
+        workbook = self.workbook
+        if (workbook is None or not 0 <= index < len(workbook.names)
+                or index in (workbook.active, workbook.pending)):
+            return
+        cancel_conversions()
+        workbook.pending = index
+        workbook.request += 1
+        self.mark_sheet_tab(index)
+        if index in workbook.pdfs:
+            self.display_sheet(index)
+            return
+        self.show_status(f"Nemo Preview — лист «{workbook.names[index]}»: преобразование…")
+        try:
+            threading.Thread(
+                target=self.convert_sheet_worker,
+                args=(workbook, index, workbook.request),
+                daemon=True,
+            ).start()
+        except Exception as error:
+            self.mark_sheet_tab(workbook.active)
+            workbook.pending = None
+            self.show_status(f"Nemo Preview — ошибка: {error}")
+
+    def convert_sheet_worker(self, workbook, index, request):
+        try:
+            pdf_path, error = convert_sheet(workbook.source, index, workbook.directory.name), None
+        except Exception as exc:
+            pdf_path, error = None, str(exc)
+        GLib.idle_add(self.finish_sheet, workbook, index, request, pdf_path, error)
+
+    def finish_sheet(self, workbook, index, request, pdf_path, error):
+        if self.workbook is not workbook or workbook.request != request:
+            return False
+        if error is not None:
+            print(f"Не удалось открыть лист «{workbook.names[index]}»: {error}", file=sys.stderr)
+            self.mark_sheet_tab(workbook.active)
+            workbook.pending = None
+            self.show_status(f"Nemo Preview — не удалось открыть лист «{workbook.names[index]}»")
+        else:
+            workbook.pdfs[index] = pdf_path
+            self.display_sheet(index)
+        return False
+
+    def show_sheet_tabs(self):
+        """A tab per sheet of the workbook, created once; the current sheet is marked."""
+        workbook = self.workbook
+        if not self.sheet_tabs:
+            group = None
+            for index, name in enumerate(workbook.names):
+                tab = Gtk.RadioButton.new_from_widget(group)
+                tab.set_label(name)
+                tab.set_property("draw-indicator", False)
+                tab.connect("clicked", self.on_sheet_tab_clicked, index)
+                self.sheet_bar.pack_start(tab, False, False, 0)
+                self.sheet_tabs.append(tab)
+                group = tab
+        self.mark_sheet_tab(workbook.active)
+        self.font_targets = [(tab, Pango.FontDescription("Sans"), 10) for tab in self.sheet_tabs]
+        self.apply_font_zoom()
+        self.sheet_bar.show_all()
+        self.sheet_scroller.show()
+
+    def mark_sheet_tab(self, index):
+        """Mark the tab of a sheet; being radio buttons, the other tabs unmark themselves."""
+        if 0 <= index < len(self.sheet_tabs):
+            self.sheet_tabs[index].set_active(True)
+
+    def on_sheet_tab_clicked(self, tab, index):
+        # Changing the mark of the radio buttons makes them emit "clicked" as well, so only a
+        # marked tab is listened to: the sheet shown and the one being converted are ignored.
+        if tab.get_active():
+            self.select_sheet(index)
+
+    def close_workbook(self):
+        if self.workbook is None:
+            return
+        self.workbook.directory.cleanup()
+        self.workbook = None
+        for tab in self.sheet_tabs:
+            self.sheet_bar.remove(tab)
+        self.sheet_tabs = []
+        self.sheet_scroller.hide()
 
     def show_markdown(self, file):
         path = self.local_path(file)
@@ -2284,6 +2560,7 @@ class PreviewWindow(Gtk.Window):
         self.current_uri = uri
         self.preview_generation += 1
         cancel_conversions()
+        self.close_workbook()
         self.reset_zoom()
         file = Gio.File.new_for_uri(uri)
         self.file_title = file.get_basename() or "Nemo Preview"
@@ -2294,7 +2571,8 @@ class PreviewWindow(Gtk.Window):
             mime_type = Gio.content_type_get_mime_type(info.get_content_type()) or ""
             kind = format_kind(file.get_basename() or "", mime_type)
             if kind in (
-                "image", "raw", "font", "rendered_image", "model", "dwg", "text", "archive"
+                "image", "raw", "font", "rendered_image", "model", "dwg", "text", "table",
+                "archive",
             ) and file.get_path() is not None:
                 self.start_zoom_load(file.get_path())
             if kind in ("pdf", "ebook", "djvu"):
@@ -2323,10 +2601,15 @@ class PreviewWindow(Gtk.Window):
                 self.start_video(uri)
             elif kind == "audio":
                 self.show_audio(uri)
+            elif kind == "table":
+                self.show_table(file)
             elif kind == "text":
                 self.show_text(file, mime_type)
             elif kind == "office":
-                self.show_converted_pdf(file)
+                if is_spreadsheet(file.get_basename() or ""):
+                    self.show_workbook(file)
+                else:
+                    self.show_converted_pdf(file)
             elif kind == "archive":
                 self.show_archive(file)
             else:
@@ -2387,6 +2670,7 @@ class PreviewWindow(Gtk.Window):
             self.geometry_restore_source_id = 0
         self.stop_playback()
         self.clear_pdf()
+        self.close_workbook()
         self.clear_font()
         self.image_pixbuf = None
         self.image_drawing_area = None
@@ -2476,6 +2760,10 @@ class PreviewWindow(Gtk.Window):
             return True
         if event.keyval == Gdk.KEY_space and self.playbin is not None:
             self.toggle_media()
+            return True
+        if (shift_pressed and event.keyval in (Gdk.KEY_Left, Gdk.KEY_Right)
+                and self.workbook is not None and self.workbook.has_tabs):
+            self.select_sheet(self.workbook.current + (1 if event.keyval == Gdk.KEY_Right else -1))
             return True
         if (
             shift_pressed

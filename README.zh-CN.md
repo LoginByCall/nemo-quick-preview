@@ -18,6 +18,7 @@
 | 列表视图：上一行 / 下一行 | `↑` / `↓` |
 | 列表视图：折叠 / 展开文件夹 | `←` / `→` |
 | PDF 及可转换文档：上一页 / 下一页 | `PageUp` / `PageDown` 或 `Shift+↑` / `Shift+↓` |
+| 含多个工作表的电子表格：上一个 / 下一个工作表（等同于点击窗口底部的标签） | `Shift+←` / `Shift+→` |
 | 图像：缩小 / 放大；文本：减小 / 增大字号 | `Ctrl+-` / `Ctrl+=` |
 | 文档：连续纵向滚动 / 分页模式 | `Ctrl+Shift+S` |
 | 删除当前文件已保存的设置并恢复默认值 | `Ctrl+Shift+D` |
@@ -28,7 +29,7 @@
 
 开启记忆功能后，当前窗口几何信息会保存到 `~/.config/nemo-quick-preview/geometry.json`。之后对该窗口的移动和尺寸调整都会自动保存。如果窗口通过系统的 Window Resize 贴靠到边缘或角落，则会保存实际贴靠的区域，用于后续打开。几何信息会应用到后续文件以及服务的新一次启动。再次按 `Ctrl+Shift+L` 会关闭该模式并删除该文件。切换状态显示在窗口标题中。
 
-对于 PDF、EPUB、FB2、MOBI、XPS、CBZ、DjVu 和可转换文档，当前页和缩放比例会自动保存。会在源文件旁创建 `sha256-<内容哈希>.spt`，其中包含 SHA-256 哈希、页码 `page` 和缩放系数 `zoom`，因此位置不依赖于文档的文件名，重命名后也能恢复。对于图像、RAW、3D 模型、DWG、文本文件、归档和字体，则会在同样的 sidecar 文件中保存缩放系数 `zoom`。对于办公文档，计算哈希的是源文件，而不是临时 PDF。如果目录是只读的，预览仍可正常工作，保存错误会显示在标题中。
+对于 PDF、EPUB、FB2、MOBI、XPS、CBZ、DjVu 和可转换文档，当前页和缩放比例会自动保存。会在源文件旁创建 `sha256-<内容哈希>.spt`，其中包含 SHA-256 哈希、页码 `page` 和缩放系数 `zoom`，因此位置不依赖于文档的文件名，重命名后也能恢复。对于图像、RAW、3D 模型、DWG、文本文件、归档和字体，则会在同样的 sidecar 文件中保存缩放系数 `zoom`。对于办公文档，计算哈希的是源文件，而不是临时 PDF。如果目录是只读的，预览仍可正常工作，保存错误会显示在标题中。对于含多个工作表的工作簿，同一个文件还保存工作表编号 `sheet`。
 
 对于音频和视频，当前播放位置以同样的 `sha256-<内容哈希>.spt` 格式保存在文件旁，但使用的是以秒为单位的 `position` 字段。该位置会周期性写入，并在暂停、快进/快退和关闭预览时写入。播放完全结束后，保存的位置会重置到开头。
 
@@ -42,8 +43,9 @@
 - OneNote `.one`：通过 Aspose.Note FOSS 在本地转换为 PDF，无需 Microsoft Office，也不发起网络请求。
 - HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示；超过 1 MiB 的文件直接以文本显示。
 - TTF、OTF、WOFF 和 WOFF2 字体：名称、字体样式、文本样例和字符。
-- 文本、源代码、CSV 和 TSV：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。
-- DOC/DOCX、XLS/XLSX/XLSM、PPT/PPTX/PPSX、ODF 及其模板、RTF、VSD/VSDX：由 LibreOffice 将文档转换为临时 PDF。电子表格（XLS/XLSX/XLSM/ODS）只显示前 200 页：工作表每约 45 行打印为一页，否则大型工作簿会渲染出数 GB 的 PDF。
+- 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。
+- CSV 和 TSV：类似 Excel 的表格——列标题 A、B、C…、行号、数字右对齐；与文本一样最多加载 1 MiB，窗口底部的提示会说明截断。
+- DOC/DOCX、XLS/XLSX/XLSM、PPT/PPTX/PPSX、ODF 及其模板、RTF、VSD/VSDX：由 LibreOffice 将文档转换为临时 PDF。电子表格（XLS/XLSX/XLSM/ODS）只显示前 200 页：工作表每约 45 行打印为一页，否则大型工作簿会渲染出数 GB 的 PDF。含多个工作表的工作簿按工作表逐个显示：窗口底部是可见工作表名称的标签，点击标签或按 `Shift+←` / `Shift+→` 切换工作表，每个工作表各显示前 200 页。
 - PDF、EPUB、FB2、无 DRM 的 MOBI、XPS 和 CBZ：直接通过 MuPDF 渲染；DjVu 通过 DjVuLibre 和 MuPDF 逐页渲染。
 - 音频：通过 GStreamer 显示封面、标题、艺术家、专辑、时长，并提供暂停和快进/快退。
 - ZIP、TAR（含压缩变体）、7z、RAR、ISO 和 CAB：显示条目的名称、大小和日期，无需解压归档。列表在后台读取并分批填充，因此含数十万个条目的归档不会卡住窗口。
@@ -122,7 +124,9 @@ Nemo-preview/
 - 图标/紧凑视图直接通过 `NemoIconContainer` 接收方向键操作；所选 URI 会与辅助功能（accessibility）元素进行匹配。
 - MuPDF 直接打开 PDF、EPUB、FB2、MOBI、XPS 和 CBZ。DjVuLibre 只将所请求的 DjVu 页面提取为单页 PDF，再由 MuPDF 渲染；临时 PDF 在该页渲染完成后立即删除，不会转换整本书。首页或已保存的页面在后台线程中以最大 2000 px 的尺寸渲染。其余页面仅在打开时渲染。连续模式下，内存中保留可见页面及两侧各两页相邻页面，并在后台线程中提前渲染；临时 PNG 缓存只保留当前页两侧各 16 页，并在切换文件或关闭预览时删除。
 - 办公文档、ODF、RTF 和 VSD 由 LibreOffice 在隔离的临时目录中转换为 PDF，随后使用同一个 MuPDF 渲染器。转换在后台线程中执行；用户一旦选择其他文件或关闭预览，正在进行的转换就会停止。
+- 含多个工作表的工作簿按工作表逐个显示。可见工作表的名称直接从文件读取（XLSX 读 `xl/workbook.xml`，ODS 读 `content.xml`；XLS 和 XLSB 先由 LibreOffice 另存为 XLSX）。切换到某个工作表时才单独转换它：在工作簿副本中其余工作表被隐藏，LibreOffice 不会把它们导出到 PDF。已经打开过的工作表不会重复转换；工作表编号与页码、缩放一起保存在 sidecar 中。
 - GtkSourceView 根据文件名和 MIME 类型选择语言。文本后端最多读取 1 MiB 外加一个字节，用于判断内容是否被截断。超过 32 KiB 字符的行会被截断，行超过 2000 字符时关闭语法高亮。
+- CSV 和 TSV 由 `csv` 模块解析：分隔符（逗号、分号、制表符或 `|`）按第一行选择，编码为 UTF-8，失败时回退到 cp1251（Excel 的保存编码）。与归档一样，表格在显示前分批填充，列宽按最长的单元格设置。
 - 音频使用 `GstPbutils.Discoverer` 获取标签和封面，使用 `playbin` 进行播放和快进/快退。音频和视频共用 Space 播放/暂停、Shift+方向键的加速快进/快退，以及保存秒数位置的 SHA-256 sidecar。
 - RAW 通过 rawpy 在后台线程中解码：先提取内嵌的 JPEG/位图，若不存在则进行完整解码。结果由通用的图像渲染器显示。
 - TTF/OTF 直接在 Fontconfig 中注册；WOFF/WOFF2 先由 FontTools 转换为临时 TTF。文本样例通过 Pango 绘制。
@@ -133,7 +137,7 @@ Nemo-preview/
 
 ## 限制
 
-- 文本预览限制为 1 MiB；超过 1 MiB 的 Markdown 和 HTML 以及源代码以带语法高亮的文本形式显示，而不是渲染后的 HTML 页面。
+- 文本预览限制为 1 MiB；超过 1 MiB 的 Markdown 和 HTML 以及源代码以带语法高亮的文本形式显示，而不是渲染后的 HTML 页面。CSV 和 TSV 表格同样只显示前 1 MiB。
 - 图像最多按四个屏幕的大小解码，因此超大图像在最大缩放时细节会有所平滑。
 - EPUB 和 FB2 以 MuPDF 的分页布局显示；该布局可能与专用阅读器的布局不同。
 - OneNote 通过 Aspose.Note FOSS 的 PDF 导出显示；元素的位置可能与 Microsoft OneNote 中不同。

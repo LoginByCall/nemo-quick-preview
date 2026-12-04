@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
+import io
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -13,7 +17,9 @@ import zipfile
 import tarfile
 from dataclasses import dataclass
 from datetime import datetime
+from html import unescape
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 try:
     import pymupdf
@@ -48,6 +54,12 @@ class TextData:
     truncated: bool
     lines_cut: bool
     highlight: bool
+
+
+@dataclass(frozen=True)
+class TableData:
+    rows: list[list[str]]
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -218,6 +230,7 @@ _RAW_EXTENSIONS = frozenset({".cr2", ".nef", ".arw", ".dng"})
 _FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2"})
 _HTML_EXTENSIONS = frozenset({".html", ".htm", ".xhtml"})
 _MARKDOWN_EXTENSIONS = frozenset({".md", ".markdown", ".mdown", ".mkd"})
+_TABLE_EXTENSIONS = frozenset({".csv", ".tsv"})
 _RENDERED_IMAGE_EXTENSIONS = frozenset({".psd", ".xcf"})
 _MODEL_EXTENSIONS = frozenset({".stl", ".obj"})
 _DWG_EXTENSIONS = frozenset({".dwg"})
@@ -234,7 +247,7 @@ _AUDIO_EXTENSIONS = frozenset({
 })
 _TEXT_EXTENSIONS = frozenset({
     ".txt", ".text", ".log",
-    ".rst", ".adoc", ".asciidoc", ".org", ".csv", ".tsv", ".json",
+    ".rst", ".adoc", ".asciidoc", ".org", ".json",
     ".jsonl", ".ndjson", ".xml", ".xsd", ".xsl", ".xslt", ".html",
     ".htm", ".xhtml", ".css", ".scss", ".sass", ".less", ".js", ".mjs",
     ".cjs", ".jsx", ".ts", ".tsx", ".py", ".pyw", ".pyi", ".java",
@@ -378,6 +391,9 @@ _TEXT_MIME_TYPES = frozenset({
 _MARKDOWN_MIME_TYPES = frozenset({
     "text/markdown", "application/markdown", "application/x-markdown",
 })
+_TABLE_MIME_TYPES = frozenset({
+    "text/csv", "text/tab-separated-values", "text/comma-separated-values", "application/csv",
+})
 
 
 def read_text(path: str) -> TextData:
@@ -405,6 +421,55 @@ def read_text(path: str) -> TextData:
     return TextData(
         "\n".join(lines), truncated, lines_cut, longest <= MAX_HIGHLIGHT_LINE_CHARS
     )
+
+
+def _guess_delimiter(text: str) -> str:
+    """The most frequent of the usual separators outside quotes on the first line."""
+    counts = {delimiter: 0 for delimiter in (",", ";", "\t", "|")}
+    quoted = False
+    for char in text.partition("\n")[0]:
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char in counts:
+            counts[char] += 1
+    return max(counts, key=counts.get)
+
+
+def read_table(path: str) -> TableData:
+    """Read the leading rows of a CSV/TSV file, at most one MiB like text."""
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(MAX_TEXT_BYTES + 1)
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось прочитать файл «{path}»: {exc}") from exc
+
+    truncated = len(data) > MAX_TEXT_BYTES
+    data = data[:MAX_TEXT_BYTES]
+    if b"\x00" in data:
+        raise RuntimeError(
+            f"Файл «{path}» содержит NUL-байты и похож на бинарный; "
+            "откройте его в специализированной программе."
+        )
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Excel saves CSV in the system encoding unless "CSV UTF-8" is chosen.
+        text = data.decode("cp1251", errors="replace")
+    if truncated:
+        # The byte limit cuts the file in the middle of a line: that line is dropped.
+        cut = text.rfind("\n")
+        text = text[:cut] if cut >= 0 else ""
+    delimiter = "\t" if Path(path).suffix.lower() == ".tsv" else _guess_delimiter(text)
+    rows = [row for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter) if row]
+    return TableData(rows, truncated)
+
+
+def is_number(value: str) -> bool:
+    try:
+        float(value)
+    except ValueError:
+        return False
+    return True
 
 
 def render_raw_preview(path: str, output_dir: str) -> str:
@@ -705,6 +770,8 @@ def format_kind(path: str, mime_type: str) -> str:
         return "dwg"
     if suffix in _ONENOTE_EXTENSIONS:
         return "onenote"
+    if suffix in _TABLE_EXTENSIONS:
+        return "table"
     if suffix == ".ai":
         return "ai"
 
@@ -740,6 +807,8 @@ def format_kind(path: str, mime_type: str) -> str:
         return "video"
     if mime.startswith("audio/"):
         return "audio"
+    if mime in _TABLE_MIME_TYPES:
+        return "table"
     if mime.startswith("text/") or mime in _TEXT_MIME_TYPES or mime.endswith(("+xml", "+json")):
         return "text"
     if mime in _ARCHIVE_MIME_TYPES:
@@ -842,9 +911,13 @@ def _run_conversion(
     return result
 
 
+def is_spreadsheet(path: str) -> bool:
+    return Path(path).suffix.lower() in _SPREADSHEET_SUFFIXES
+
+
 def spreadsheet_page_limit(path: str) -> int | None:
     """How many leading pages of a spreadsheet the preview exports; None for any other document."""
-    if Path(path).suffix.lower() in _SPREADSHEET_SUFFIXES:
+    if is_spreadsheet(path):
         return SPREADSHEET_PAGE_LIMIT
     return None
 
@@ -877,28 +950,15 @@ def convert_to_pdf(path: str, output_dir: str) -> str:
     output_path = output_directory / f"{source.stem}.pdf"
 
     export_filter = _pdf_export_filter(source)
-    with tempfile.TemporaryDirectory(prefix=".lo-profile-", dir=output_directory) as profile:
-        profile_uri = Path(profile).resolve().as_uri()
-
-        def convert(target: str) -> subprocess.CompletedProcess[str]:
-            return _run_conversion(
-                [
-                    "soffice", "--headless", f"-env:UserInstallation={profile_uri}",
-                    "--convert-to", target, "--outdir", str(output_directory), str(source),
-                ],
-                source,
-                "libreoffice",
-            )
-
-        try:
-            result = convert(export_filter)
-        except ConversionStopped:
+    try:
+        result = _run_libreoffice(source, output_directory, export_filter)
+    except ConversionStopped:
+        raise
+    except RuntimeError:
+        if export_filter == "pdf":
             raise
-        except RuntimeError:
-            if export_filter == "pdf":
-                raise
-            # LibreOffice older than 7.4 does not understand filter options: export everything.
-            result = convert("pdf")
+        # LibreOffice older than 7.4 does not understand filter options: export everything.
+        result = _run_libreoffice(source, output_directory, "pdf")
 
     try:
         valid = output_path.is_file() and output_path.stat().st_size > 0
@@ -912,6 +972,202 @@ def convert_to_pdf(path: str, output_dir: str) -> str:
         raise RuntimeError(message)
     return str(output_path)
 
+
+def _run_libreoffice(source: Path, output_directory: Path, target: str) -> subprocess.CompletedProcess[str]:
+    """Run LibreOffice once, with a profile of its own so that it never touches the user's."""
+    with tempfile.TemporaryDirectory(prefix=".lo-profile-", dir=output_directory) as profile:
+        return _run_conversion(
+            [
+                "soffice", "--headless", f"-env:UserInstallation={Path(profile).resolve().as_uri()}",
+                "--convert-to", target, "--outdir", str(output_directory), str(source),
+            ],
+            source,
+            "libreoffice",
+        )
+
+
+_ATTRIBUTE = re.compile(r"([\w:.-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+_HIDDEN_STYLE = b"nemo-preview-hidden"
+
+
+def _start_tags(xml: bytes, pattern: bytes) -> list[tuple[int, int, bytes, dict[str, str]]]:
+    """Start tags matching the pattern as (start, end, tag text, attributes).
+
+    The XML is scanned as text: the content.xml of a sheet with a million rows is far too big
+    to build a tree from, and only a few tags are of interest here.
+    """
+    tags = []
+    for match in re.finditer(pattern, xml):
+        position, quote = match.end(), 0
+        while quote or xml[position] != 0x3E:  # the tag ends at the > outside attribute values
+            if not quote and xml[position] in (0x22, 0x27):  # " '
+                quote = xml[position]
+            elif quote == xml[position]:
+                quote = 0
+            position += 1
+        end = position + 1
+        tag = xml[match.start():end]
+        attributes = {
+            name: unescape(double if double is not None else single)
+            for name, double, single in _ATTRIBUTE.findall(tag.decode("utf-8"))
+        }
+        tags.append((match.start(), end, tag, attributes))
+    return tags
+
+
+def _rewritten_tag(tag: bytes, attributes: dict[str, str]) -> bytes:
+    """A start tag with its attributes replaced."""
+    element = tag.split(None, 1)[0].rstrip(b"/>")
+    body = "".join(f" {name}={quoteattr(value)}" for name, value in attributes.items())
+    return element + body.encode("utf-8") + (b"/>" if tag.endswith(b"/>") else b">")
+
+
+def _replace_tags(xml: bytes, tags, replace) -> bytes:
+    """The XML with every start tag for which replace() returns a new one rewritten."""
+    pieces, last = [], 0
+    for position, (start, end, tag, attributes) in enumerate(tags):
+        new_tag = replace(position, tag, attributes)
+        if new_tag is not None and new_tag != tag:
+            pieces += [xml[last:start], new_tag]
+            last = end
+    pieces.append(xml[last:])
+    return b"".join(pieces)
+
+
+class _OoxmlSheets:
+    """Sheets of an OOXML workbook (XLSX): listed in xl/workbook.xml, hidden by their state."""
+
+    member = "xl/workbook.xml"
+    tag = rb"<sheet(?=[\s/>])"
+    name = "name"
+
+    def is_hidden(self, attributes: dict[str, str], xml: bytes) -> bool:
+        return attributes.get("state", "visible") != "visible"
+
+    def with_one_visible_sheet(self, xml: bytes, tags, keep: int) -> bytes:
+        def hide(position, tag, attributes):
+            return None if position == keep else _rewritten_tag(tag, {**attributes, "state": "hidden"})
+
+        def activate(position, tag, attributes):
+            return _rewritten_tag(tag, {**attributes, "activeTab": str(keep)})
+
+        xml = _replace_tags(xml, tags, hide)
+        # LibreOffice shows the active sheet again when it opens the copy: make the kept sheet active.
+        views = _start_tags(xml, rb"<workbookView(?=[\s/>])")
+        if views:
+            return _replace_tags(xml, views, activate)
+        return xml.replace(
+            b"<sheets>", b'<bookViews><workbookView activeTab="%d"/></bookViews><sheets>' % keep, 1
+        )
+
+
+class _OdfSheets:
+    """Sheets of an ODF spreadsheet (ODS): listed in content.xml, hidden by their table style."""
+
+    member = "content.xml"
+    tag = rb"<table:table(?=[\s/>])"
+    name = "table:name"
+
+    def is_hidden(self, attributes: dict[str, str], xml: bytes) -> bool:
+        return attributes.get("table:style-name") in _hidden_table_styles(xml)
+
+    def with_one_visible_sheet(self, xml: bytes, tags, keep: int) -> bytes:
+        def hide(position, tag, attributes):
+            if position == keep:
+                return None
+            return _rewritten_tag(tag, {**attributes, "table:style-name": _HIDDEN_STYLE.decode()})
+
+        style = (
+            b'<style:style style:name="' + _HIDDEN_STYLE + b'" style:family="table">'
+            b'<style:table-properties table:display="false"/></style:style>'
+        )
+        xml = _replace_tags(xml, tags, hide)
+        end = xml.find(b"</office:automatic-styles>")
+        if end >= 0:
+            return xml[:end] + style + xml[end:]
+        end = xml.find(b"<office:body>")
+        if end < 0:
+            raise RuntimeError("В таблице не найдены стили листов")
+        return xml[:end] + b"<office:automatic-styles>" + style + b"</office:automatic-styles>" + xml[end:]
+
+
+def _hidden_table_styles(xml: bytes) -> set[str]:
+    """Names of the table styles that hide their sheet."""
+    styles = _start_tags(xml, rb"<style:style(?=[\s/>])")
+    properties = _start_tags(xml, rb"<style:table-properties(?=[\s/>])")
+    hidden = set()
+    for _, end, tag, attributes in styles:
+        if tag.endswith(b"/>") or attributes.get("style:family") != "table":
+            continue
+        closing = xml.find(b"</style:style>", end)
+        for start, _, _, table_properties in properties:
+            if end <= start < closing:
+                if table_properties.get("table:display") == "false":
+                    hidden.add(attributes.get("style:name"))
+                break
+    return hidden
+
+
+_OOXML_SHEETS = _OoxmlSheets()
+_ODF_SHEETS = _OdfSheets()
+_ZIPPED_SHEETS = {
+    ".xlsx": _OOXML_SHEETS, ".xlsm": _OOXML_SHEETS, ".xltx": _OOXML_SHEETS,
+    ".ods": _ODF_SHEETS, ".ots": _ODF_SHEETS,
+}
+
+
+def _sheets(source: Path) -> list[tuple[str, bool]]:
+    """The name and the visibility of every sheet of a zip-based spreadsheet, in order."""
+    fmt = _ZIPPED_SHEETS[source.suffix.lower()]
+    with zipfile.ZipFile(source) as archive:
+        xml = archive.read(fmt.member)
+    return [
+        (attributes.get(fmt.name, ""), not fmt.is_hidden(attributes, xml))
+        for _, _, _, attributes in _start_tags(xml, fmt.tag)
+    ]
+
+
+def _with_one_visible_sheet(xml: bytes, fmt, visible_index: int) -> bytes:
+    """The workbook XML with every sheet hidden but one, counted among the sheets that are shown."""
+    tags = _start_tags(xml, fmt.tag)
+    shown = [position for position, (_, _, _, attributes) in enumerate(tags) if not fmt.is_hidden(attributes, xml)]
+    return fmt.with_one_visible_sheet(xml, tags, shown[visible_index])
+
+
+def open_workbook(path: str, work_dir: str) -> tuple[str, list[str]]:
+    """The file to export the sheets of a spreadsheet from, and the names of its shown sheets.
+
+    XLS and XLSB keep their sheets in a binary stream: LibreOffice first writes an XLSX copy of them.
+    """
+    source = Path(path)
+    if source.suffix.lower() not in _ZIPPED_SHEETS:
+        _run_libreoffice(source, Path(work_dir), "xlsx")
+        source = Path(work_dir) / f"{source.stem}.xlsx"
+        if not source.is_file():
+            raise RuntimeError(f"Преобразование завершилось, но файл «{source.name}» отсутствует.")
+    return str(source), [name for name, shown in _sheets(source) if shown]
+
+
+def convert_sheet(path: str, index: int, work_dir: str) -> str:
+    """PDF of one shown sheet of a zip-based spreadsheet.
+
+    Every other sheet is hidden in a copy of the workbook, and LibreOffice leaves hidden
+    sheets out of a PDF export.
+    """
+    source = Path(path)
+    fmt = _ZIPPED_SHEETS[source.suffix.lower()]
+    copy = Path(work_dir) / f"sheet-{index + 1}{source.suffix}"
+    try:
+        with zipfile.ZipFile(source) as original, zipfile.ZipFile(copy, "w") as hidden:
+            for info in original.infolist():
+                if info.filename == fmt.member:
+                    hidden.writestr(info, _with_one_visible_sheet(original.read(info), fmt, index))
+                elif not info.is_dir():
+                    with original.open(info) as reader, hidden.open(info, "w") as writer:
+                        shutil.copyfileobj(reader, writer)
+        return convert_to_pdf(str(copy), work_dir)
+    finally:
+        copy.unlink(missing_ok=True)
 
 def _format_zip_modified(date_time: tuple[int, ...]) -> str:
     try:

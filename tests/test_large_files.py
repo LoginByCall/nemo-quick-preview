@@ -350,5 +350,259 @@ class SpreadsheetExportTest(unittest.TestCase):
             self.convert("book.xlsx", formats.ConversionStopped)
 
 
+
+class SheetExportTest(unittest.TestCase):
+    XLSX_HEAD = (b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                 b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
+    XLSX_VIEWS = b'<bookViews><workbookView xWindow="240" activeTab="0"/></bookViews>'
+    XLSX_SHEETS = (b'<sheet name="One" sheetId="1" r:id="rId1"/>'
+                   b'<sheet name="A &amp; B" sheetId="2" state="hidden" r:id="rId2"/>'
+                   b'<sheet name="Two &quot;q&quot;" sheetId="3" state="visible" r:id="rId3"/>'
+                   b'<sheet name="X" sheetId="4" state="veryHidden" r:id="rId4"/>')
+    ODS_HEAD = (b'<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                b'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
+                b'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">')
+    ODS_STYLES = (b'<office:automatic-styles>'
+                  b'<style:style style:name="ta1" style:family="table">'
+                  b'<style:table-properties table:display="true"/></style:style>'
+                  b'<style:style style:name="ta2" style:family="table">'
+                  b'<style:table-properties table:display="false" style:writing-mode="lr-tb"/></style:style>'
+                  b'</office:automatic-styles>')
+    ODS_TABLES = (b'<table:table table:name="First" table:style-name="ta1">'
+                  b'<table:table-row><table:table-cell/></table:table-row></table:table>'
+                  b'<table:table table:name="Hidden &lt;&amp;&gt;" table:style-name="ta2"/>'
+                  b'<table:table table:name="Third" table:style-name="ta1"/>')
+    HIDDEN_STYLE = (b'<style:style style:name="nemo-preview-hidden" style:family="table">'
+                    b'<style:table-properties table:display="false"/></style:style>')
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def xlsx(self, views=XLSX_VIEWS):
+        path = self.directory / "book.xlsx"
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("xl/workbook.xml",
+                             self.XLSX_HEAD + views + b"<sheets>" + self.XLSX_SHEETS + b"</sheets></workbook>")
+            archive.writestr("xl/worksheets/sheet1.xml", "<worksheet/>")
+        return path
+
+    def ods(self, styles):
+        path = self.directory / "book.ods"
+        body = b"<office:body><office:spreadsheet>" + self.ODS_TABLES + b"</office:spreadsheet></office:body>"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("content.xml", self.ODS_HEAD + styles + body + b"</office:document-content>")
+            archive.writestr("meta.xml", "<office:document-meta/>")
+        return path
+
+    def sheet_attributes(self, xml, fmt):
+        return [attributes for _, _, _, attributes in formats._start_tags(xml, fmt.tag)]
+
+    def export(self, source, index, member):
+        """Run convert_sheet with LibreOffice stubbed out: every member of the copy it made."""
+        members = {}
+
+        def fake(copy, work_dir):
+            with zipfile.ZipFile(copy) as archive:
+                members.update({name: archive.read(name) for name in archive.namelist()})
+            return str(Path(work_dir) / "sheet.pdf")
+
+        original = Path(source).read_bytes()
+        with mock.patch.object(formats, "convert_to_pdf", fake):
+            formats.convert_sheet(str(source), index, str(self.directory))
+        self.assertEqual(Path(source).read_bytes(), original)  # the user's file is never touched
+        self.assertEqual([path.name for path in self.directory.iterdir()], [Path(source).name])
+        self.assertIn(member, members)
+        return members
+
+    def test_workbook_lists_its_shown_sheets_in_order(self):
+        source, names = formats.open_workbook(str(self.xlsx()), str(self.directory))
+        self.assertEqual((Path(source).name, names), ("book.xlsx", ["One", 'Two "q"']))
+        # ODF keeps the visibility of a sheet in its table style, not in the sheet element.
+        _, names = formats.open_workbook(str(self.ods(self.ODS_STYLES)), str(self.directory))
+        self.assertEqual(names, ["First", "Third"])
+
+    def test_sheet_export_hides_every_other_sheet(self):
+        members = self.export(self.xlsx(), 1, "xl/workbook.xml")
+        states = [attributes.get("state", "visible")
+                  for attributes in self.sheet_attributes(members["xl/workbook.xml"], formats._OOXML_SHEETS)]
+        self.assertEqual(states, ["hidden", "hidden", "visible", "hidden"])
+        # LibreOffice shows the active sheet again when it opens the copy: the exported sheet is active.
+        self.assertIn(b'activeTab="2"', members["xl/workbook.xml"])
+        self.assertEqual((members["[Content_Types].xml"], members["xl/worksheets/sheet1.xml"]),
+                         (b"<Types/>", b"<worksheet/>"))
+
+    def test_workbook_without_a_view_gets_the_exported_sheet_active(self):
+        members = self.export(self.xlsx(views=b""), 0, "xl/workbook.xml")
+        self.assertIn(b'<bookViews><workbookView activeTab="0"/></bookViews><sheets>', members["xl/workbook.xml"])
+
+    def test_odf_sheets_are_hidden_by_their_table_style(self):
+        members = self.export(self.ods(self.ODS_STYLES), 0, "content.xml")
+        styles = [attributes.get("table:style-name")
+                  for attributes in self.sheet_attributes(members["content.xml"], formats._ODF_SHEETS)]
+        self.assertEqual(styles, ["ta1", "nemo-preview-hidden", "nemo-preview-hidden"])
+        self.assertIn(self.HIDDEN_STYLE + b"</office:automatic-styles>", members["content.xml"])
+        self.assertEqual(members["meta.xml"], b"<office:document-meta/>")
+
+    def test_odf_workbook_without_styles_gets_them(self):
+        # With no styles in the document nothing marks the second sheet as hidden: the third is exported.
+        members = self.export(self.ods(b""), 2, "content.xml")
+        styles = [attributes.get("table:style-name")
+                  for attributes in self.sheet_attributes(members["content.xml"], formats._ODF_SHEETS)]
+        self.assertEqual(styles, ["nemo-preview-hidden", "nemo-preview-hidden", "ta1"])
+        self.assertIn(b"<office:automatic-styles>" + self.HIDDEN_STYLE
+                      + b"</office:automatic-styles><office:body>", members["content.xml"])
+
+    def test_legacy_workbook_is_read_from_an_xlsx_copy(self):
+        legacy = self.directory / "book.xls"
+        legacy.write_bytes(b"\xd0\xcf\x11\xe0binary")
+        copy = self.xlsx().read_bytes()
+
+        def fake(source, output_directory, target):
+            self.assertEqual(target, "xlsx")
+            (output_directory / "book.xlsx").write_bytes(copy)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with mock.patch.object(formats, "_run_libreoffice", fake):
+            source, names = formats.open_workbook(str(legacy), str(self.directory))
+        self.assertEqual((Path(source).name, names), ("book.xlsx", ["One", 'Two "q"']))
+
+    def test_legacy_workbook_without_a_copy_is_reported(self):
+        legacy = self.directory / "book.xls"
+        legacy.write_bytes(b"binary")
+        with mock.patch.object(formats, "_run_libreoffice", lambda *args: None):
+            with self.assertRaisesRegex(RuntimeError, "book.xlsx"):
+                formats.open_workbook(str(legacy), str(self.directory))
+
+
+class TableReadTest(unittest.TestCase):
+    def read(self, name, content):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / name
+        path.write_bytes(content)
+        return formats.read_table(str(path))
+
+    def test_csv_is_split_into_cells_by_its_own_separator(self):
+        data = self.read("sales.csv", 'id;name;price\n1;"a;b"\n2;"c\ncontinued";3\n\n'.encode("utf-8"))
+        self.assertEqual(data.rows, [["id", "name", "price"], ["1", "a;b"], ["2", "c\ncontinued", "3"]])
+        self.assertFalse(data.truncated)
+
+    def test_tsv_always_uses_tabs(self):
+        data = self.read("data.tsv", b"a,b\tc,d\n1,2\t3,4\n")
+        self.assertEqual(data.rows, [["a,b", "c,d"], ["1,2", "3,4"]])
+
+    def test_separator_is_guessed_on_the_first_line_outside_quotes(self):
+        self.assertEqual(formats._guess_delimiter("a|b|c\nd|e\n"), "|")
+        self.assertEqual(formats._guess_delimiter("a,b;c\nd,e;f\n"), ",")
+        self.assertEqual(formats._guess_delimiter('"a,b",c\n'), ",")
+
+    def test_bom_and_legacy_excel_encoding(self):
+        bom = self.read("bom.csv", b"\xef\xbb\xbfname;count\nbolt;2\n")
+        self.assertEqual(bom.rows, [["name", "count"], ["bolt", "2"]])
+        legacy = self.read("legacy.csv", "Номер;Название\n1;Винт\n".encode("cp1251"))
+        self.assertEqual(legacy.rows, [["Номер", "Название"], ["1", "Винт"]])
+
+    def test_only_complete_rows_within_one_mebibyte_are_read(self):
+        data = self.read("big.csv", b"a,b\n" * (formats.MAX_TEXT_BYTES // 4 + 10))
+        self.assertTrue(data.truncated)
+        self.assertEqual(len(data.rows), formats.MAX_TEXT_BYTES // 4)
+        self.assertEqual(data.rows[-1], ["a", "b"])
+
+    def test_binary_file_is_refused_like_text(self):
+        with self.assertRaises(RuntimeError):
+            self.read("x.csv", b"a,b\x00c")
+
+    def test_cells_that_look_like_numbers(self):
+        cells = ("12", "-3.5", "1e3", " 7 ", "a1", "", "1,5")
+        self.assertEqual([formats.is_number(cell) for cell in cells],
+                         [True, True, True, True, False, False, False])
+
+    def test_csv_and_tsv_are_tables(self):
+        self.assertEqual(formats.format_kind("data.csv", "text/csv"), "table")
+        self.assertEqual(formats.format_kind("data.tsv", ""), "table")
+        self.assertEqual(formats.format_kind("notes.txt", "text/plain"), "text")
+
+    def test_spreadsheet_column_names(self):
+        letters = nqp.PreviewWindow.column_letter
+        self.assertEqual([letters(index) for index in (0, 1, 25, 26, 27, 51, 52, 701, 702)],
+                         ["A", "B", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA"])
+
+    def test_table_row_carries_the_row_number_and_the_cell_alignment(self):
+        rows = [["a", "1"], ["b"]]
+        self.assertEqual(nqp.PreviewWindow.table_row(None, rows, 2, 1), ["2", "b", 0.0, "", 0.0])
+        self.assertEqual(nqp.PreviewWindow.table_row(None, rows, 2, 0), ["1", "a", 0.0, "1", 1.0])
+
+    def test_columns_are_sized_to_their_longest_cell(self):
+        rows = [["short", "x"], ["a much longer cell", "longer"], ["tiny"]]
+        self.assertEqual(nqp.PreviewWindow.longest_cells(rows, 2), ["a much longer cell", "longer"])
+        self.assertEqual(nqp.PreviewWindow.longest_cells([], 0), [])
+
+
+class FakeFiller:
+    """PreviewWindow without GTK: the slice fill needs only these members."""
+
+    def __init__(self):
+        self.preview_generation = 1
+
+    preview_is_stale = PreviewWindow.preview_is_stale
+    fill_in_slices = PreviewWindow.fill_in_slices
+    finish_fill = PreviewWindow.finish_fill
+
+
+class SliceFillTest(unittest.TestCase):
+    def setUp(self):
+        self.window = FakeFiller()
+        self.model, self.done, self.scheduled = mock.Mock(), mock.Mock(), []
+        patcher = mock.patch.object(nqp.GLib, "idle_add", self.idle_add)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def idle_add(self, callback, *args):
+        self.scheduled.append((callback, args))
+        return len(self.scheduled)
+
+    def fill(self, items):
+        PreviewWindow.fill_in_slices(
+            self.window, self.window.preview_generation, self.model, items,
+            lambda index: ("row", index), self.done,
+        )
+
+    def run_scheduled(self):
+        callback, args = self.scheduled.pop()
+        callback(*args)
+
+    def test_a_short_table_is_shown_right_away(self):
+        self.fill(["a", "b"])
+        self.assertEqual([call.args[0] for call in self.model.append.call_args_list],
+                         [("row", 0), ("row", 1)])
+        self.done.assert_called_once_with(self.model)
+        self.assertEqual(self.scheduled, [])
+
+    def test_a_long_table_is_shown_after_the_last_slice(self):
+        count = nqp.ROWS_PER_SLICE * 2 + 3
+        self.fill(range(count))
+        self.assertEqual((self.model.append.call_count, bool(self.scheduled)), (nqp.ROWS_PER_SLICE, True))
+        self.done.assert_not_called()
+        self.run_scheduled()
+        self.assertEqual((self.model.append.call_count, bool(self.scheduled)),
+                         (nqp.ROWS_PER_SLICE * 2, True))
+        self.done.assert_not_called()
+        self.run_scheduled()
+        self.assertEqual(self.model.append.call_count, count)
+        self.done.assert_called_once_with(self.model)
+        self.assertEqual(self.scheduled, [])
+
+    def test_a_table_left_by_the_user_is_never_shown(self):
+        self.fill(range(nqp.ROWS_PER_SLICE + 1))
+        self.done.reset_mock()
+        self.window.preview_generation = 2
+        self.run_scheduled()
+        self.assertEqual(self.model.append.call_count, nqp.ROWS_PER_SLICE)
+        self.done.assert_not_called()
+        self.assertEqual(self.scheduled, [])
+
 if __name__ == "__main__":
     unittest.main()
