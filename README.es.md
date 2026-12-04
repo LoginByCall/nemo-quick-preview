@@ -36,17 +36,17 @@ Para audio y vídeo, la posición de reproducción actual se guarda en el mismo 
 
 ## Formatos compatibles
 
-- Imágenes y vídeo; los RAW CR2/NEF/ARW/DNG se decodifican mediante LibRaw/rawpy. PSD/XCF se convierten mediante ImageMagick, y AI mediante MuPDF o Ghostscript.
+- Imágenes y vídeo (las imágenes se decodifican en un marco de como máximo cuatro tamaños de pantalla; los archivos de cientos de megapíxeles que GdkPixbuf no puede abrir los decodifica Pillow); los RAW CR2/NEF/ARW/DNG se decodifican mediante LibRaw/rawpy. PSD/XCF se convierten mediante ImageMagick, y AI mediante MuPDF o Ghostscript.
 - STL y OBJ: renderizado offscreen de la geometría 3D mediante trimesh y Matplotlib.
 - DWG: conversión mediante LibreDWG a DXF y renderizado mediante ezdxf con escala automática.
 - OneNote `.one`: conversión local a PDF mediante Aspose.Note FOSS, sin Microsoft Office ni peticiones de red.
-- HTML y Markdown: renderizado estático mediante WeasyPrint sin JavaScript ni recursos de red; en caso de error hay disponible una alternativa de texto (fallback).
+- HTML y Markdown: renderizado estático mediante WeasyPrint sin JavaScript ni recursos de red; en caso de error hay disponible una alternativa de texto (fallback); los archivos de más de 1 MiB se muestran directamente como texto.
 - Fuentes TTF, OTF, WOFF y WOFF2: nombre, estilo tipográfico, muestras de texto y glifos.
-- Texto y código fuente: se cargan como máximo 1 MiB y la sintaxis se resalta mediante GtkSourceView. Al superar el límite se muestra una advertencia en la parte inferior de la ventana.
-- DOC/DOCX, XLS/XLSX, PPT/PPTX, ODF, RTF y VSD: LibreOffice convierte el documento a un PDF temporal.
+- Texto, código fuente, CSV y TSV: se cargan como máximo 1 MiB y la sintaxis se resalta mediante GtkSourceView. Al superar el límite se muestra una advertencia en la parte inferior de la ventana. Las líneas de más de 32 KiB de caracteres se recortan (con aviso en la parte inferior de la ventana) y el resaltado se desactiva cuando una línea supera los 2000 caracteres: GtkSourceView tarda demasiado en ellas.
+- DOC/DOCX, XLS/XLSX/XLSM, PPT/PPTX/PPSX, ODF y sus plantillas, RTF, VSD/VSDX: LibreOffice convierte el documento a un PDF temporal. Las hojas de cálculo (XLS/XLSX/XLSM/ODS) se muestran como sus primeras 200 páginas: una hoja imprime una página por cada ~45 filas, así que un libro grande daría lugar a un PDF de gigabytes.
 - PDF, EPUB, FB2, MOBI sin DRM, XPS y CBZ: renderizado directamente mediante MuPDF; DjVu, página a página mediante DjVuLibre y MuPDF.
 - Audio: portada, título, intérprete, álbum, duración, pausa y retroceso/avance mediante GStreamer.
-- ZIP, TAR (incluidas las variantes comprimidas), 7z, RAR, ISO y CAB: nombre, tamaño y fecha de los elementos sin desempaquetar el archivo comprimido.
+- ZIP, TAR (incluidas las variantes comprimidas), 7z, RAR, ISO y CAB: nombre, tamaño y fecha de los elementos sin desempaquetar el archivo comprimido. La lista se lee en segundo plano y se rellena por trozos, así que un archivo con cientos de miles de elementos no bloquea la ventana.
 
 La conversión y el renderizado a PDF se realizan en un directorio temporal que se elimina al cambiar de archivo o al cerrar la vista previa. Para documentos y archivos comprimidos se necesitan archivos locales.
 
@@ -58,10 +58,10 @@ La conversión y el renderizado a PDF se realizan en un directorio temporal que 
 - GStreamer con `playbin`, `gtksink`, `GstPbutils` y los códecs de los formatos necesarios.
 - MuPDF 2.2 para PDF, EPUB, FB2, MOBI, XPS y CBZ; el instalador crea un `venv` aislado y lo instala mediante pip.
 - DjVuLibre para DjVu; si no existe el `ddjvu` del sistema, el instalador desempaqueta los paquetes de Ubuntu en un directorio de usuario sin `sudo`.
-- LibreOffice para documentos de oficina, ODF, RTF y VSD.
+- LibreOffice para documentos de oficina, ODF, RTF y VSD. Mostrar las hojas de cálculo por sus primeras páginas requiere LibreOffice 7.4 o posterior; una versión más antigua exporta la hoja completa.
 - `rawpy`/LibRaw para RAW CR2, NEF, ARW y DNG.
 - FontTools y Brotli para fuentes; WOFF/WOFF2 se convierten a un TTF temporal y Fontconfig registra la fuente para Pango.
-- Python-Markdown y WeasyPrint para el renderizado estático de HTML/Markdown.
+- Python-Markdown y WeasyPrint para el renderizado estático de HTML/Markdown. Pillow (instalado con WeasyPrint) decodifica las imágenes que GdkPixbuf no puede abrir.
 - ImageMagick para PSD/XCF y Ghostscript para las variantes PostScript de AI.
 - trimesh, NumPy y Matplotlib para el renderizado offscreen de STL/OBJ.
 - LibreDWG y ezdxf para DWG; si no existe el `dwg2dxf` del sistema, el instalador compila LibreDWG en un directorio de usuario, para lo que se necesitan GCC, Make y curl.
@@ -120,20 +120,21 @@ Nemo-preview/
 - `org.nemo.Preview.Navigation`, `/org/nemo/Preview/Navigation`: interfaz interna del proyecto para memorizar la ventana activa y transmitir la navegación.
 - La vista de lista usa el `GtkTreeModel` real, por lo que se conservan el criterio de ordenación actual y el orden inverso (reverse order).
 - La vista de iconos/compacta recibe la tecla de flecha directamente a través de `NemoIconContainer`; el URI seleccionado se asocia con el elemento de accesibilidad.
-- MuPDF abre directamente PDF, EPUB, FB2, MOBI, XPS y CBZ. DjVuLibre extrae solo la página DjVu solicitada a un PDF de una sola página, que después renderiza MuPDF; el PDF temporal se elimina justo después de renderizar la página y no se convierte el libro completo. La primera página o la guardada se renderiza en un hilo secundario con un tamaño de hasta 2000 px. Las demás páginas solo se renderizan al abrirlas y se guardan en una caché PNG temporal hasta cambiar de archivo o cerrar la vista previa.
-- Los documentos de oficina, ODF, RTF y VSD se convierten con LibreOffice a PDF en un directorio temporal aislado y después se usa el mismo renderizador de MuPDF. La conversión se realiza en un hilo secundario; el resultado se descarta si el usuario ya seleccionó otro archivo o cerró la vista previa.
-- GtkSourceView elige el lenguaje por el nombre y el tipo MIME del archivo. El backend de texto lee como máximo 1 MiB más un byte para determinar el truncamiento.
+- MuPDF abre directamente PDF, EPUB, FB2, MOBI, XPS y CBZ. DjVuLibre extrae solo la página DjVu solicitada a un PDF de una sola página, que después renderiza MuPDF; el PDF temporal se elimina justo después de renderizar la página y no se convierte el libro completo. La primera página o la guardada se renderiza en un hilo secundario con un tamaño de hasta 2000 px. Las demás páginas solo se renderizan al abrirlas. En el modo continuo, la memoria mantiene las páginas visibles más dos vecinas por lado, renderizadas por adelantado en un hilo secundario; la caché PNG temporal solo conserva 16 páginas por lado alrededor de la actual y se elimina al cambiar de archivo o cerrar la vista previa.
+- Los documentos de oficina, ODF, RTF y VSD se convierten con LibreOffice a PDF en un directorio temporal aislado y después se usa el mismo renderizador de MuPDF. La conversión se realiza en un hilo secundario; la conversión ya iniciada se detiene en cuanto el usuario selecciona otro archivo o cierra la vista previa.
+- GtkSourceView elige el lenguaje por el nombre y el tipo MIME del archivo. El backend de texto lee como máximo 1 MiB más un byte para determinar el truncamiento. Las líneas de más de 32 KiB de caracteres se recortan y el resaltado se desactiva cuando una línea supera los 2000 caracteres.
 - El audio usa `GstPbutils.Discoverer` para las etiquetas y la portada, y `playbin` para la reproducción y el retroceso/avance. El audio y el vídeo comparten el play/pause con Space, el retroceso/avance acelerado con Shift+flechas y el sidecar SHA-256 con la posición en segundos.
 - El RAW se decodifica en un hilo secundario mediante rawpy: primero se extrae el JPEG/bitmap incrustado y, si no existe, se realiza la decodificación completa. El resultado se muestra con el renderizador de imágenes común.
 - TTF/OTF se registran en Fontconfig directamente; WOFF/WOFF2 primero se convierten con FontTools a un TTF temporal. Las muestras de texto se generan mediante Pango.
-- El HTML se renderiza con WeasyPrint en un hilo secundario. JavaScript no se ejecuta y los recursos HTTP/HTTPS/FTP se bloquean; en caso de error se abre la vista previa de texto anterior. El AI compatible con PDF se abre con MuPDF y el AI PostScript se convierte con Ghostscript. PSD/XCF y STL/OBJ se renderizan a PNG temporales mediante ImageMagick y Matplotlib Agg respectivamente.
+- El HTML se renderiza con WeasyPrint en un hilo secundario. JavaScript no se ejecuta y los recursos HTTP/HTTPS/FTP se bloquean; en caso de error, y también con archivos de más de 1 MiB, se abre la vista previa de texto anterior. El AI compatible con PDF se abre con MuPDF y el AI PostScript se convierte con Ghostscript. PSD/XCF y STL/OBJ se renderizan a PNG temporales mediante ImageMagick y Matplotlib Agg respectivamente.
 - OneNote se convierte con Aspose.Note FOSS a un PDF temporal y usa el renderizador por páginas común con conservación de la posición. El DWG se convierte en un hilo secundario con LibreDWG a DXF y se renderiza con ezdxf mediante Matplotlib Agg con escala automática del modelspace.
-- ZIP/TAR se leen mediante `zipfile`/`tarfile`, 7z/ISO/CAB mediante `7z l -slt` y RAR mediante 7z con fallback a `unrar lt`; el contenido de los elementos no se extrae.
+- ZIP/TAR se leen mediante `zipfile`/`tarfile`, 7z/ISO/CAB mediante `7z l -slt` y RAR mediante 7z con fallback a `unrar lt`; el contenido de los elementos no se extrae. La lista se lee en un hilo secundario y rellena la tabla por trozos.
 - El servicio utiliza el backend gráfico de la sesión (Wayland si la sesión está en Wayland). En Wayland no se conserva la posición absoluta de la ventana (solo el tamaño). Para que el pegado en aplicaciones X11 funcione de forma fiable, el texto copiado se coloca además en el portapapeles de X11 (XWayland); se requiere un XWayland en funcionamiento.
 
 ## Limitaciones
 
-- La vista previa de texto está limitada a 1 MiB; Markdown y el código fuente se muestran como texto con resaltado, no como una página HTML renderizada.
+- La vista previa de texto está limitada a 1 MiB; Markdown y HTML de más de 1 MiB, así como el código fuente, se muestran como texto con resaltado, no como una página HTML renderizada.
+- Las imágenes se decodifican en un marco de como máximo cuatro tamaños de pantalla, por lo que los detalles finos de imágenes muy grandes quedan suavizados con el zoom máximo.
 - EPUB y FB2 se muestran con la paginación de MuPDF; puede diferir de la de un lector especializado.
 - OneNote se muestra mediante la exportación a PDF de Aspose.Note FOSS; la disposición de los elementos puede diferir de la de Microsoft OneNote.
 - El DWG se muestra como la proyección del modelspace en el plano XY. Los objetos ACIS y el renderizado 3D completo no están soportados por el motor ezdxf.

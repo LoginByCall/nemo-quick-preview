@@ -28,7 +28,9 @@ from gi.repository import Gdk, GdkPixbuf, GdkX11, Gio, GLib, Gst, GstPbutils, Gt
 
 from nemo_quick_preview_formats import (
     MAX_TEXT_BYTES,
+    MAX_TEXT_LINE_CHARS,
     open_document_renderer,
+    cancel_conversions,
     convert_to_pdf,
     convert_ai_to_pdf,
     convert_onenote_to_pdf,
@@ -41,8 +43,10 @@ from nemo_quick_preview_formats import (
     render_markdown_to_pdf,
     render_dwg_preview,
     render_image_preview,
+    render_huge_image_preview,
     render_model_preview,
     render_raw_preview,
+    spreadsheet_page_limit,
 )
 
 Gdk.set_allowed_backends("x11,wayland")
@@ -64,6 +68,10 @@ BUS_XML = """
   </interface>
 </node>
 """
+
+CONTINUOUS_MARGIN = 2
+PAGE_CACHE_MARGIN = 16
+ARCHIVE_ROWS_PER_SLICE = 2000
 
 
 class PreviewWindow(Gtk.Window):
@@ -101,8 +109,9 @@ class PreviewWindow(Gtk.Window):
         self.font_temp_dir = None
         self.pdf_drawing_area = None
         self.pdf_reflowable = False
-        self.pdf_render_lock = threading.Lock()
+        self.pdf_render_lock = threading.RLock()
         self.pdf_text_document = None
+        self.pdf_text_document_key = None
         self.pdf_page_in_flight = False
         self.pdf_page_words = {}
         self.pdf_page_lines = {}
@@ -129,6 +138,8 @@ class PreviewWindow(Gtk.Window):
         self.continuous_offset_x = 0.0
         self.continuous_offset_y = 0.0
         self.continuous_pixbufs = {}
+        self.continuous_keep = ()
+        self.continuous_prefetching = set()
         self.continuous_page_timeout_id = 0
         self.file_title = "Nemo Preview"
         self.title_timeout_id = 0
@@ -363,13 +374,18 @@ class PreviewWindow(Gtk.Window):
         self.media_seek_direction = 0
         self.media_seek_step = 1.0
 
-    def clear_pdf(self):
+    def close_pdf_document(self):
         if self.pdf_text_document is not None:
             try:
                 self.pdf_text_document.close()
             except Exception:
                 pass
-            self.pdf_text_document = None
+        self.pdf_text_document = None
+        self.pdf_text_document_key = None
+
+    def clear_pdf(self):
+        with self.pdf_render_lock:
+            self.close_pdf_document()
         if self.continuous_page_timeout_id:
             GLib.Source.remove(self.continuous_page_timeout_id)
             self.continuous_page_timeout_id = 0
@@ -385,6 +401,8 @@ class PreviewWindow(Gtk.Window):
         self.continuous_layout = []
         self.continuous_layout_width = 0
         self.continuous_pixbufs = {}
+        self.continuous_keep = ()
+        self.continuous_prefetching = set()
         if self.pdf_temp_dir is not None:
             self.pdf_temp_dir.cleanup()
             self.pdf_temp_dir = None
@@ -661,11 +679,8 @@ class PreviewWindow(Gtk.Window):
 
     def load_pdf_page_worker(self, page_index, generation):
         try:
-            output = self.render_pdf_page_file(
-                self.pdf_path,
-                Path(self.pdf_temp_dir.name),
-                page_index,
-                font_scale=self.zoom,
+            output = self.cache_pdf_page(
+                generation, self.pdf_path, Path(self.pdf_temp_dir.name), page_index
             )
         except Exception as error:
             GLib.idle_add(self.finish_pdf_page_load, generation, page_index, str(error), None)
@@ -695,10 +710,25 @@ class PreviewWindow(Gtk.Window):
         self.pdf_drawing_area.queue_draw()
         return False
 
+    def image_box(self):
+        # Four screen sizes cover the zoom range for ordinary photos, while a full decode of a
+        # gigapixel image would need gigabytes or fail outright.
+        width, height = self.monitor_size()
+        return width * 4, height * 4
+
     def show_image(self, file, uri):
         stream = file.read(None)
         try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_stream(stream, None)
+            pixbuf = GdkPixbuf.Pixbuf.new_from_stream_at_scale(
+                stream, *self.image_box(), True, None
+            )
+        except TypeError:
+            # GdkPixbuf gives up on images of hundreds of megapixels.
+            self.show_rendered_image(
+                file, partial(render_huge_image_preview, box=self.image_box()),
+                "Загрузка изображения…",
+            )
+            return
         finally:
             stream.close(None)
         self.display_image(pixbuf)
@@ -809,7 +839,7 @@ class PreviewWindow(Gtk.Window):
         language = GtkSource.LanguageManager.get_default().guess_language(
             file.get_basename(), mime_type
         )
-        if language is not None:
+        if language is not None and data.highlight:
             buffer.set_language(language)
             buffer.set_highlight_syntax(True)
         scheme = GtkSource.StyleSchemeManager.get_default().get_scheme("oblivion")
@@ -827,11 +857,15 @@ class PreviewWindow(Gtk.Window):
 
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         container.pack_start(scrolled, True, True, 0)
+        notes = []
         if data.truncated:
-            status = Gtk.Label(
-                label=f"Показан только первый 1 МиБ ({MAX_TEXT_BYTES} байт); остаток файла не загружен",
-                xalign=0,
+            notes.append(
+                f"Показан только первый 1 МиБ ({MAX_TEXT_BYTES} байт); остаток файла не загружен"
             )
+        if data.lines_cut:
+            notes.append(f"Строки длиннее {MAX_TEXT_LINE_CHARS} символов обрезаны")
+        if notes:
+            status = Gtk.Label(label="\n".join(notes), xalign=0)
             status.get_style_context().add_class("preview-status")
             container.pack_start(status, False, False, 0)
         self.replace_content(container)
@@ -852,12 +886,54 @@ class PreviewWindow(Gtk.Window):
         return ""
 
     def show_archive(self, file):
-        entries = list_archive(self.local_path(file))
+        path = self.local_path(file)
+        generation = self.preview_generation
+        self.show_message("Чтение архива…")
+        threading.Thread(
+            target=self.load_archive_worker, args=(path, generation), daemon=True
+        ).start()
+
+    def load_archive_worker(self, path, generation):
+        try:
+            entries = list_archive(path)
+        except Exception as error:
+            GLib.idle_add(self.finish_archive_error, generation, str(error))
+        else:
+            GLib.idle_add(self.display_archive, generation, entries)
+
+    def finish_archive_error(self, generation, message):
+        if not self.preview_is_stale(generation):
+            self.show_message(f"Не удалось открыть предпросмотр:\n{message}")
+        return False
+
+    def display_archive(self, generation, entries):
+        if self.preview_is_stale(generation):
+            return False
         model = Gtk.ListStore(str, str, str)
-        for entry in entries:
+        if self.fill_archive_model(generation, model, entries):
+            self.show_archive_tree(model, len(entries))
+        return False
+
+    def fill_archive_model(self, generation, model, entries, start=0):
+        """Append one slice of rows; True once the model is complete."""
+        if self.preview_is_stale(generation):
+            return False
+        end = min(len(entries), start + ARCHIVE_ROWS_PER_SLICE)
+        for entry in entries[start:end]:
             size = "Папка" if entry.is_directory else self.format_size(entry.size)
             model.append((entry.name, size, entry.modified))
+        if end < len(entries):
+            GLib.idle_add(self.finish_archive_model, generation, model, entries, end)
+        return end >= len(entries)
 
+    def finish_archive_model(self, generation, model, entries, start):
+        # Rows go into the model in slices and before the tree view exists: a view that is
+        # already listening redoes its layout for every portion, which made filling slow.
+        if self.fill_archive_model(generation, model, entries, start):
+            self.show_archive_tree(model, len(entries))
+        return False
+
+    def show_archive_tree(self, model, count):
         tree = Gtk.TreeView(model=model)
         tree.set_can_focus(False)
         font_targets = []
@@ -877,7 +953,7 @@ class PreviewWindow(Gtk.Window):
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         container.pack_start(scrolled, True, True, 0)
         status = Gtk.Label(
-            label=f"Элементов: {len(entries)}. Архив не распаковывается.", xalign=0
+            label=f"Элементов: {count}. Архив не распаковывается.", xalign=0
         )
         status.get_style_context().add_class("preview-status")
         font_targets.append((status, Pango.FontDescription("Sans"), 10))
@@ -888,20 +964,46 @@ class PreviewWindow(Gtk.Window):
         self.update_title()
         self.present_preview(850, 600)
 
+    def pdf_page_renderer(self, path, font_scale):
+        """Document shared by page renders and text selection; call under the render lock."""
+        document = self.pdf_text_document
+        key = self.pdf_text_document_key
+        if (
+            document is not None
+            and key[0] == path
+            and (font_scale == key[1] or not document.is_reflowable)
+        ):
+            return document
+        self.close_pdf_document()
+        self.pdf_text_document = open_document_renderer(path, font_scale)
+        self.pdf_text_document_key = (path, font_scale)
+        return self.pdf_text_document
+
+    def prune_pdf_page_cache(self, cache_dir, page_index):
+        # Rendered pages sit in /tmp, which is often RAM-backed: keep only the pages around the
+        # current one, the rest are rendered again on demand.
+        for cached in cache_dir.glob("page-*"):
+            number = cached.name[5:].split("-")[0].split(".")[0]
+            if number.isdigit() and abs(int(number) - 1 - page_index) > PAGE_CACHE_MARGIN:
+                cached.unlink(missing_ok=True)
+
     def render_pdf_page_file(self, path, temp_dir, page_index, renderer=None, font_scale=1.0):
         output = temp_dir / f"page-{page_index + 1}-font-{font_scale:.3f}.png"
         with self.pdf_render_lock:
             if output.exists():
                 return output
-            owns_renderer = renderer is None
-            if owns_renderer:
-                renderer = open_document_renderer(path, font_scale)
-            try:
-                renderer.render_page(page_index, output, 2000)
-            finally:
-                if owns_renderer:
-                    renderer.close()
+            self.prune_pdf_page_cache(temp_dir, page_index)
+            if renderer is None:
+                renderer = self.pdf_page_renderer(path, font_scale)
+            renderer.render_page(page_index, output, 2000)
         return output
+
+    def cache_pdf_page(self, generation, path, temp_dir, page_index):
+        """Worker side: render a page into the cache unless a newer preview replaced this one."""
+        with self.pdf_render_lock:
+            if self.preview_is_stale(generation):
+                return None
+            return self.render_pdf_page_file(path, temp_dir, page_index, font_scale=self.zoom)
 
     def render_pdf_page(self, path, temp_dir, page_index):
         output = self.render_pdf_page_file(path, temp_dir, page_index, font_scale=self.zoom)
@@ -1076,13 +1178,21 @@ class PreviewWindow(Gtk.Window):
         visible = {
             page_index
             for page_index, (y, _, height) in enumerate(self.continuous_layout)
-            if y + height >= self.continuous_offset_y
-            and y <= self.continuous_offset_y + allocation.height
+            if y + height > self.continuous_offset_y
+            and y < self.continuous_offset_y + allocation.height
         }
+        if not visible:
+            return False
+        # The viewport plus a few pages on each side stays in memory; anything further away is
+        # dropped here and rendered again when it comes into view.
+        self.continuous_keep = range(
+            max(0, min(visible) - CONTINUOUS_MARGIN),
+            min(self.pdf_page_count, max(visible) + 1 + CONTINUOUS_MARGIN),
+        )
         self.continuous_pixbufs = {
             page_index: pixbuf
             for page_index, pixbuf in self.continuous_pixbufs.items()
-            if page_index in visible
+            if page_index in self.continuous_keep
         }
         for page_index in visible:
             pixbuf = self.continuous_page_pixbuf(page_index)
@@ -1104,6 +1214,49 @@ class PreviewWindow(Gtk.Window):
                         cairo_context, page_index, rect, pixbuf,
                     )
             cairo_context.restore()
+        self.prefetch_continuous_pages()
+        return False
+
+    def prefetch_continuous_pages(self):
+        missing = [
+            page_index for page_index in self.continuous_keep
+            if page_index not in self.continuous_pixbufs
+            and page_index not in self.continuous_prefetching
+        ]
+        if not missing:
+            return
+        self.continuous_prefetching.update(missing)
+        generation = self.preview_generation
+        path, temp_dir = self.pdf_path, Path(self.pdf_temp_dir.name)
+
+        def work():
+            outputs = {}
+            for page_index in missing:
+                if page_index not in self.continuous_keep:
+                    continue
+                try:
+                    output = self.cache_pdf_page(generation, path, temp_dir, page_index)
+                except Exception as error:
+                    print(f"Не удалось открыть страницу {page_index + 1}: {error}", file=sys.stderr)
+                    continue
+                if output is None:
+                    break
+                outputs[page_index] = output
+            GLib.idle_add(self.finish_continuous_prefetch, generation, missing, outputs)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_continuous_prefetch(self, generation, page_indexes, outputs):
+        if self.preview_is_stale(generation):
+            return False
+        self.continuous_prefetching.difference_update(page_indexes)
+        for page_index, output in outputs.items():
+            if page_index in self.continuous_keep and page_index not in self.continuous_pixbufs:
+                try:
+                    self.continuous_pixbufs[page_index] = GdkPixbuf.Pixbuf.new_from_file(str(output))
+                except Exception as error:
+                    print(f"Не удалось открыть страницу {page_index + 1}: {error}", file=sys.stderr)
+        self.pdf_drawing_area.queue_draw()
         return False
 
     def clear_pdf_selection(self):
@@ -1421,6 +1574,7 @@ class PreviewWindow(Gtk.Window):
             self.continuous_page_timeout_id = 0
         self.continuous = False
         self.continuous_pixbufs = {}
+        self.continuous_keep = ()
         self.continuous_layout = []
         self.continuous_layout_width = 0
         self.clear_pdf_selection()
@@ -1443,7 +1597,8 @@ class PreviewWindow(Gtk.Window):
 
     def show_continuous(self):
         try:
-            with open_document_renderer(self.pdf_path, self.zoom) as renderer:
+            with self.pdf_render_lock:
+                renderer = self.pdf_page_renderer(self.pdf_path, self.zoom)
                 self.continuous_page_sizes = renderer.page_sizes
         except Exception as error:
             self.show_status(f"Nemo Preview — ошибка непрерывного режима: {error}")
@@ -1472,19 +1627,6 @@ class PreviewWindow(Gtk.Window):
             self.show_continuous()
         return True
 
-    def replace_pdf_text_document(self, zoom):
-        if self.pdf_text_document is not None:
-            try:
-                self.pdf_text_document.close()
-            except Exception:
-                pass
-            self.pdf_text_document = None
-        try:
-            self.pdf_text_document = open_document_renderer(self.pdf_path, zoom)
-        except Exception as error:
-            self.pdf_text_document = None
-            print(f"Не удалось открыть текстовый слой: {error}", file=sys.stderr)
-
     def change_markdown_zoom(self, zoom):
         self.zoom = zoom
         self.zoom_user_interacted = True
@@ -1497,7 +1639,8 @@ class PreviewWindow(Gtk.Window):
 
     def change_ebook_zoom(self, zoom):
         try:
-            with open_document_renderer(self.pdf_path, zoom) as renderer:
+            with self.pdf_render_lock:
+                renderer = self.pdf_page_renderer(self.pdf_path, zoom)
                 page_count = renderer.page_count
                 page_sizes = renderer.page_sizes
                 page_index = min(self.pdf_page_index, page_count - 1)
@@ -1519,7 +1662,6 @@ class PreviewWindow(Gtk.Window):
         self.pdf_page_index = page_index
         self.image_pixbuf = pixbuf
         if self.pdf_reflowable:
-            self.replace_pdf_text_document(zoom)
             self.pdf_page_words = {}
             self.pdf_page_lines = {}
             self.clear_pdf_selection()
@@ -1578,15 +1720,16 @@ class PreviewWindow(Gtk.Window):
         text_document = None
         try:
             sidecar_path, content_hash, page_index, zoom = self.load_pdf_position(source_path)
-            with open_document_renderer(path, zoom) as renderer:
-                page_count = renderer.page_count
-                reflowable = renderer.is_reflowable
-                page_index = min(page_index, page_count - 1)
-                image_path = self.render_pdf_page_file(
-                    path, Path(temp_dir.name), page_index, renderer=renderer, font_scale=zoom
-                )
             text_document = open_document_renderer(path, zoom)
+            page_count = text_document.page_count
+            reflowable = text_document.is_reflowable
+            page_index = min(page_index, page_count - 1)
+            image_path = self.render_pdf_page_file(
+                path, Path(temp_dir.name), page_index, renderer=text_document, font_scale=zoom
+            )
         except Exception as error:
+            if text_document is not None:
+                text_document.close()
             GLib.idle_add(self.finish_pdf_error, temp_dir, generation, str(error))
         else:
             GLib.idle_add(
@@ -1627,6 +1770,10 @@ class PreviewWindow(Gtk.Window):
             if format_kind(source_path, "") == "markdown":
                 self.pdf_reflowable = True
                 self.show_continuous()
+            elif self.pdf_page_count == (spreadsheet_page_limit(source_path) or 0):
+                self.show_status(
+                    f"Nemo Preview — показаны первые {self.pdf_page_count} страниц таблицы"
+                )
         return False
 
     def finish_pdf_error(self, temp_dir, generation, message):
@@ -1653,6 +1800,7 @@ class PreviewWindow(Gtk.Window):
         self.image_pixbuf = pixbuf
         self.image_drawing_area = image
         self.pdf_text_document = text_document
+        self.pdf_text_document_key = (path, zoom)
         self.pdf_page_words = {}
         self.pdf_page_lines = {}
         self.pdf_selection = None
@@ -2135,6 +2283,7 @@ class PreviewWindow(Gtk.Window):
 
         self.current_uri = uri
         self.preview_generation += 1
+        cancel_conversions()
         self.reset_zoom()
         file = Gio.File.new_for_uri(uri)
         self.file_title = file.get_basename() or "Nemo Preview"
@@ -2229,6 +2378,7 @@ class PreviewWindow(Gtk.Window):
 
     def close_preview(self):
         self.preview_generation += 1
+        cancel_conversions()
         if self.focus_source_id:
             GLib.Source.remove(self.focus_source_id)
             self.focus_source_id = 0

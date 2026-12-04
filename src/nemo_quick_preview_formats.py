@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
+import signal
 import subprocess
 import tempfile
+import threading
 import zipfile
 import tarfile
 from dataclasses import dataclass
@@ -28,14 +32,22 @@ except ImportError:
 
 
 MAX_TEXT_BYTES = 1024 * 1024
+MAX_TEXT_LINE_CHARS = 32 * 1024
+MAX_HIGHLIGHT_LINE_CHARS = 2000
 _CONVERSION_TIMEOUT = 120
+SPREADSHEET_PAGE_LIMIT = 200
+_SPREADSHEET_SUFFIXES = frozenset({".xls", ".xlsx", ".xlsm", ".xlsb", ".xltx", ".ods", ".ots"})
 _ARCHIVE_TIMEOUT = 60
+_conversions = set()
+_conversions_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
 class TextData:
     text: str
     truncated: bool
+    lines_cut: bool
+    highlight: bool
 
 
 @dataclass(frozen=True)
@@ -190,8 +202,10 @@ def open_document_renderer(path: str, font_scale: float = 1.0):
 
 
 _OFFICE_EXTENSIONS = frozenset({
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-    ".odt", ".ods", ".odp", ".odg", ".odf", ".rtf", ".vsd",
+    ".doc", ".docx", ".dotx", ".xls", ".xlsx", ".xlsm", ".xlsb", ".xltx",
+    ".ppt", ".pptx", ".ppsx", ".potx",
+    ".odt", ".ods", ".odp", ".odg", ".odf", ".ott", ".ots", ".otp", ".rtf",
+    ".vsd", ".vsdx",
 })
 _EBOOK_EXTENSIONS = frozenset({".epub", ".fb2", ".mobi", ".xps", ".cbz"})
 _DJVU_EXTENSIONS = frozenset({".djvu", ".djv"})
@@ -241,19 +255,29 @@ _OFFICE_MIME_TYPES = frozenset({
     "application/msword",
     "application/vnd.ms-word",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
     "application/vnd.ms-excel",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+    "application/vnd.ms-excel.sheet.binary.macroenabled.12",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
     "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.openxmlformats-officedocument.presentationml.template",
     "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.text-template",
     "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.spreadsheet-template",
     "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.oasis.opendocument.presentation-template",
     "application/vnd.oasis.opendocument.graphics",
     "application/vnd.oasis.opendocument.formula",
     "application/rtf",
     "text/rtf",
     "application/vnd.visio",
     "application/x-visio",
+    "application/vnd.ms-visio.drawing.main+xml",
 })
 _EBOOK_MIME_TYPES = frozenset({
     "application/epub+zip",
@@ -357,7 +381,7 @@ _MARKDOWN_MIME_TYPES = frozenset({
 
 
 def read_text(path: str) -> TextData:
-    """Read at most one MiB of a UTF-8 text file."""
+    """Read at most one MiB of a UTF-8 text file, keeping lines short enough to display fast."""
     try:
         with open(path, "rb") as stream:
             data = stream.read(MAX_TEXT_BYTES + 1)
@@ -371,7 +395,16 @@ def read_text(path: str) -> TextData:
             f"Файл «{path}» содержит NUL-байты и похож на бинарный; "
             "откройте его в специализированной программе."
         )
-    return TextData(data.decode("utf-8-sig", errors="replace"), truncated)
+    # GtkSourceView lays out and highlights a line in time quadratic in its length, so a
+    # minified single-line file would freeze the window for seconds.
+    lines = data.decode("utf-8-sig", errors="replace").split("\n")
+    longest = max(map(len, lines))
+    lines_cut = longest > MAX_TEXT_LINE_CHARS
+    if lines_cut:
+        lines = [line[:MAX_TEXT_LINE_CHARS] for line in lines]
+    return TextData(
+        "\n".join(lines), truncated, lines_cut, longest <= MAX_HIGHLIGHT_LINE_CHARS
+    )
 
 
 def render_raw_preview(path: str, output_dir: str) -> str:
@@ -434,6 +467,8 @@ def register_font(path: str) -> None:
 
 
 def render_html_to_pdf(path: str, output_dir: str) -> str:
+    if Path(path).stat().st_size > MAX_TEXT_BYTES:
+        raise RuntimeError("HTML-файл больше 1 МиБ; показан текстовый режим.")
     try:
         from weasyprint import HTML, URLFetcher
     except ImportError as exc:
@@ -446,15 +481,15 @@ def render_html_to_pdf(path: str, output_dir: str) -> str:
 
 
 def render_markdown_to_pdf(path: str, output_dir: str, font_scale: float = 1.0) -> str:
+    data = read_text(path)
+    if data.truncated:
+        raise RuntimeError("Markdown-файл больше 1 МиБ; показан текстовый режим.")
     try:
         from markdown import markdown
         from weasyprint import HTML, URLFetcher
     except ImportError as exc:
         raise RuntimeError("Для Markdown-рендера нужны пакеты markdown и weasyprint.") from exc
 
-    data = read_text(path)
-    if data.truncated:
-        raise RuntimeError("Markdown-файл больше 1 МиБ; показан текстовый режим.")
     body = markdown(data.text, extensions=("extra", "sane_lists"))
     document = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>
@@ -482,6 +517,27 @@ def render_image_preview(path: str, output_dir: str) -> str:
         "imagemagick",
         "PNG",
     )
+    return str(output)
+
+
+def render_huge_image_preview(path: str, output_dir: str, box: tuple[int, int]) -> str:
+    """Decode an image GdkPixbuf refused; JPEG is scaled down by the decoder itself."""
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError(
+            "Для очень больших изображений нужен пакет Pillow. Переустановите предпросмотр."
+        ) from exc
+    # The file was chosen by the user, so Pillow's decompression-bomb limit does not apply.
+    limit, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, None
+    try:
+        with Image.open(path) as image:
+            image.draft("RGB", box)
+            image.thumbnail(box)
+            output = Path(output_dir) / "preview.png"
+            image.convert("RGB").save(str(output))
+    finally:
+        Image.MAX_IMAGE_PIXELS = limit
     return str(output)
 
 
@@ -713,32 +769,70 @@ def _process_output(result: subprocess.CompletedProcess[str]) -> str:
     return details
 
 
+class ConversionStopped(RuntimeError):
+    """The conversion was killed, by the timeout or because the preview moved on: a retry is pointless."""
+
+
+class ConversionTimeout(ConversionStopped):
+    pass
+
+
+def _kill_conversion(process):
+    # Each conversion runs in its own session: soffice forks soffice.bin, so the whole group goes.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def cancel_conversions():
+    """Stop the conversions still running for a preview the user has already left.
+
+    Only the signal is sent here: the thread that started the process reads its output and reaps it.
+    """
+    with _conversions_lock:
+        for process in _conversions:
+            _kill_conversion(process)
+
+
 def _run_conversion(
     command: list[str], source: Path, package: str, target: str = "PDF"
 ) -> subprocess.CompletedProcess[str]:
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
-            timeout=_CONVERSION_TIMEOUT,
-            check=False,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
             f"Не найдена программа «{command[0]}». Для преобразования «{source.name}» "
             f"установите пакет Ubuntu: sudo apt install {package}."
         ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"Не удалось запустить преобразование «{source.name}»: {exc}") from exc
+    with _conversions_lock:
+        _conversions.add(process)
+    try:
+        stdout, stderr = process.communicate(timeout=_CONVERSION_TIMEOUT)
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
+        _kill_conversion(process)
+        process.communicate()
+        raise ConversionTimeout(
             f"Преобразование файла «{source.name}» заняло больше "
             f"{_CONVERSION_TIMEOUT} секунд и было остановлено."
         ) from exc
-    except OSError as exc:
-        raise RuntimeError(f"Не удалось запустить преобразование «{source.name}»: {exc}") from exc
+    finally:
+        with _conversions_lock:
+            _conversions.discard(process)
 
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if process.returncode == -signal.SIGKILL:
+        raise ConversionStopped(f"Преобразование файла «{source.name}» остановлено.")
     if result.returncode != 0:
         details = _process_output(result)
         message = f"Не удалось преобразовать файл «{source.name}» в {target}."
@@ -746,6 +840,24 @@ def _run_conversion(
             message += f"\n{details}"
         raise RuntimeError(message)
     return result
+
+
+def spreadsheet_page_limit(path: str) -> int | None:
+    """How many leading pages of a spreadsheet the preview exports; None for any other document."""
+    if Path(path).suffix.lower() in _SPREADSHEET_SUFFIXES:
+        return SPREADSHEET_PAGE_LIMIT
+    return None
+
+
+def _pdf_export_filter(source: Path) -> str:
+    # A sheet prints to a page per ~45 rows: a 300 000-row workbook made LibreOffice render
+    # 13 000 pages into a 1.3 GB PDF and the preview fail, so only the leading pages are exported.
+    if spreadsheet_page_limit(str(source)) is not None:
+        options = json.dumps({
+            "PageRange": {"type": "string", "value": f"1-{SPREADSHEET_PAGE_LIMIT}"},
+        })
+        return f"pdf:calc_pdf_Export:{options}"
+    return "pdf"
 
 
 def convert_to_pdf(path: str, output_dir: str) -> str:
@@ -764,17 +876,29 @@ def convert_to_pdf(path: str, output_dir: str) -> str:
         raise RuntimeError(f"Не удалось создать каталог для PDF «{output_dir}»: {exc}") from exc
     output_path = output_directory / f"{source.stem}.pdf"
 
-    if kind == "office":
-        with tempfile.TemporaryDirectory(prefix=".lo-profile-", dir=output_directory) as profile:
-            profile_uri = Path(profile).resolve().as_uri()
-            result = _run_conversion(
+    export_filter = _pdf_export_filter(source)
+    with tempfile.TemporaryDirectory(prefix=".lo-profile-", dir=output_directory) as profile:
+        profile_uri = Path(profile).resolve().as_uri()
+
+        def convert(target: str) -> subprocess.CompletedProcess[str]:
+            return _run_conversion(
                 [
                     "soffice", "--headless", f"-env:UserInstallation={profile_uri}",
-                    "--convert-to", "pdf", "--outdir", str(output_directory), str(source),
+                    "--convert-to", target, "--outdir", str(output_directory), str(source),
                 ],
                 source,
                 "libreoffice",
             )
+
+        try:
+            result = convert(export_filter)
+        except ConversionStopped:
+            raise
+        except RuntimeError:
+            if export_filter == "pdf":
+                raise
+            # LibreOffice older than 7.4 does not understand filter options: export everything.
+            result = convert("pdf")
 
     try:
         valid = output_path.is_file() and output_path.stat().st_size > 0

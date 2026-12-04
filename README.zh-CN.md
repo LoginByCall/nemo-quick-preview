@@ -36,17 +36,17 @@
 
 ## 支持的格式
 
-- 图像和视频；RAW CR2/NEF/ARW/DNG 通过 LibRaw/rawpy 解码。PSD/XCF 通过 ImageMagick 转换，AI 通过 MuPDF 或 Ghostscript 转换。
+- 图像和视频（图像最多按四个屏幕的大小解码，GdkPixbuf 打不开的数亿像素文件由 Pillow 解码）；RAW CR2/NEF/ARW/DNG 通过 LibRaw/rawpy 解码。PSD/XCF 通过 ImageMagick 转换，AI 通过 MuPDF 或 Ghostscript 转换。
 - STL 和 OBJ：通过 trimesh 和 Matplotlib 离屏渲染 3D 几何体。
 - DWG：通过 LibreDWG 转换为 DXF，再通过 ezdxf 以自动比例渲染。
 - OneNote `.one`：通过 Aspose.Note FOSS 在本地转换为 PDF，无需 Microsoft Office，也不发起网络请求。
-- HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示。
+- HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示；超过 1 MiB 的文件直接以文本显示。
 - TTF、OTF、WOFF 和 WOFF2 字体：名称、字体样式、文本样例和字符。
-- 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。
-- DOC/DOCX、XLS/XLSX、PPT/PPTX、ODF、RTF 和 VSD：由 LibreOffice 将文档转换为临时 PDF。
+- 文本、源代码、CSV 和 TSV：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。
+- DOC/DOCX、XLS/XLSX/XLSM、PPT/PPTX/PPSX、ODF 及其模板、RTF、VSD/VSDX：由 LibreOffice 将文档转换为临时 PDF。电子表格（XLS/XLSX/XLSM/ODS）只显示前 200 页：工作表每约 45 行打印为一页，否则大型工作簿会渲染出数 GB 的 PDF。
 - PDF、EPUB、FB2、无 DRM 的 MOBI、XPS 和 CBZ：直接通过 MuPDF 渲染；DjVu 通过 DjVuLibre 和 MuPDF 逐页渲染。
 - 音频：通过 GStreamer 显示封面、标题、艺术家、专辑、时长，并提供暂停和快进/快退。
-- ZIP、TAR（含压缩变体）、7z、RAR、ISO 和 CAB：显示条目的名称、大小和日期，无需解压归档。
+- ZIP、TAR（含压缩变体）、7z、RAR、ISO 和 CAB：显示条目的名称、大小和日期，无需解压归档。列表在后台读取并分批填充，因此含数十万个条目的归档不会卡住窗口。
 
 转换和 PDF 渲染在临时目录中进行，该目录在切换文件或关闭预览时删除。文档和归档需要是本地文件。
 
@@ -58,10 +58,10 @@
 - GStreamer，需带有 `playbin`、`gtksink`、`GstPbutils` 以及所需格式对应的编解码器。
 - MuPDF 2.2，用于 PDF、EPUB、FB2、MOBI、XPS 和 CBZ；安装脚本会创建隔离的 `venv` 并通过 pip 安装它。
 - DjVuLibre，用于 DjVu；如果系统没有 `ddjvu`，安装脚本会将 Ubuntu 软件包解压到用户目录，无需 `sudo`。
-- LibreOffice，用于办公文档、ODF、RTF 和 VSD。
+- LibreOffice，用于办公文档、ODF、RTF 和 VSD。按前几页显示电子表格需要 LibreOffice 7.4 或更新版本；更旧的版本会导出整个工作表。
 - `rawpy`/LibRaw，用于 RAW CR2、NEF、ARW 和 DNG。
 - FontTools 和 Brotli，用于字体；WOFF/WOFF2 会被转换为临时 TTF，并由 Fontconfig 为 Pango 注册该字体。
-- Python-Markdown 和 WeasyPrint，用于静态 HTML/Markdown 渲染。
+- Python-Markdown 和 WeasyPrint，用于静态 HTML/Markdown 渲染。Pillow（随 WeasyPrint 一起安装）负责解码 GdkPixbuf 打不开的图像。
 - ImageMagick，用于 PSD/XCF；Ghostscript，用于 PostScript 版的 AI。
 - trimesh、NumPy 和 Matplotlib，用于 STL/OBJ 的离屏渲染。
 - LibreDWG 和 ezdxf，用于 DWG；如果系统没有 `dwg2dxf`，安装脚本会在用户目录中编译 LibreDWG，这需要 GCC、Make 和 curl。
@@ -120,20 +120,21 @@ Nemo-preview/
 - `org.nemo.Preview.Navigation`、`/org/nemo/Preview/Navigation`：项目内部接口，用于记住活动窗口并传递导航操作。
 - 列表视图使用实际的 `GtkTreeModel`，因此会保留当前的排序依据和倒序设置。
 - 图标/紧凑视图直接通过 `NemoIconContainer` 接收方向键操作；所选 URI 会与辅助功能（accessibility）元素进行匹配。
-- MuPDF 直接打开 PDF、EPUB、FB2、MOBI、XPS 和 CBZ。DjVuLibre 只将所请求的 DjVu 页面提取为单页 PDF，再由 MuPDF 渲染；临时 PDF 在该页渲染完成后立即删除，不会转换整本书。首页或已保存的页面在后台线程中以最大 2000 px 的尺寸渲染。其余页面仅在打开时渲染，并保存到临时 PNG 缓存中，直到切换文件或关闭预览。
-- 办公文档、ODF、RTF 和 VSD 由 LibreOffice 在隔离的临时目录中转换为 PDF，随后使用同一个 MuPDF 渲染器。转换在后台线程中执行；如果用户已经选择了其他文件或关闭了预览，结果会被丢弃。
-- GtkSourceView 根据文件名和 MIME 类型选择语言。文本后端最多读取 1 MiB 外加一个字节，用于判断内容是否被截断。
+- MuPDF 直接打开 PDF、EPUB、FB2、MOBI、XPS 和 CBZ。DjVuLibre 只将所请求的 DjVu 页面提取为单页 PDF，再由 MuPDF 渲染；临时 PDF 在该页渲染完成后立即删除，不会转换整本书。首页或已保存的页面在后台线程中以最大 2000 px 的尺寸渲染。其余页面仅在打开时渲染。连续模式下，内存中保留可见页面及两侧各两页相邻页面，并在后台线程中提前渲染；临时 PNG 缓存只保留当前页两侧各 16 页，并在切换文件或关闭预览时删除。
+- 办公文档、ODF、RTF 和 VSD 由 LibreOffice 在隔离的临时目录中转换为 PDF，随后使用同一个 MuPDF 渲染器。转换在后台线程中执行；用户一旦选择其他文件或关闭预览，正在进行的转换就会停止。
+- GtkSourceView 根据文件名和 MIME 类型选择语言。文本后端最多读取 1 MiB 外加一个字节，用于判断内容是否被截断。超过 32 KiB 字符的行会被截断，行超过 2000 字符时关闭语法高亮。
 - 音频使用 `GstPbutils.Discoverer` 获取标签和封面，使用 `playbin` 进行播放和快进/快退。音频和视频共用 Space 播放/暂停、Shift+方向键的加速快进/快退，以及保存秒数位置的 SHA-256 sidecar。
 - RAW 通过 rawpy 在后台线程中解码：先提取内嵌的 JPEG/位图，若不存在则进行完整解码。结果由通用的图像渲染器显示。
 - TTF/OTF 直接在 Fontconfig 中注册；WOFF/WOFF2 先由 FontTools 转换为临时 TTF。文本样例通过 Pango 绘制。
-- HTML 由 WeasyPrint 在后台线程中渲染。不执行 JavaScript，HTTP/HTTPS/FTP 资源被阻止；出错时打开原有的文本预览。PDF 兼容的 AI 由 MuPDF 打开，PostScript AI 由 Ghostscript 转换。PSD/XCF 和 STL/OBJ 分别通过 ImageMagick 和 Matplotlib Agg 渲染为临时 PNG。
+- HTML 由 WeasyPrint 在后台线程中渲染。不执行 JavaScript，HTTP/HTTPS/FTP 资源被阻止；出错时以及文件超过 1 MiB 时，打开原有的文本预览。PDF 兼容的 AI 由 MuPDF 打开，PostScript AI 由 Ghostscript 转换。PSD/XCF 和 STL/OBJ 分别通过 ImageMagick 和 Matplotlib Agg 渲染为临时 PNG。
 - OneNote 由 Aspose.Note FOSS 转换为临时 PDF，并使用支持位置保存的通用分页渲染器。DWG 在后台线程中由 LibreDWG 转换为 DXF，再由 ezdxf 通过 Matplotlib Agg 渲染，模型空间（modelspace）采用自动比例。
-- ZIP/TAR 通过 `zipfile`/`tarfile` 读取，7z/ISO/CAB 通过 `7z l -slt` 读取，RAR 通过 7z 读取并回退到 `unrar lt`；不会提取条目内容。
+- ZIP/TAR 通过 `zipfile`/`tarfile` 读取，7z/ISO/CAB 通过 `7z l -slt` 读取，RAR 通过 7z 读取并回退到 `unrar lt`；不会提取条目内容。列表在后台线程中读取并分批填充表格。
 - 服务使用会话的图形后端（会话在 Wayland 上则为 Wayland）。Wayland 下窗口的绝对位置不会被保存（仅保存尺寸）。为了让粘贴到 X11 应用可靠工作，复制的文本会同时写入 X11 剪贴板（XWayland）；需要 XWayland 处于运行状态。
 
 ## 限制
 
-- 文本预览限制为 1 MiB；Markdown 和源代码以带语法高亮的文本形式显示，而不是渲染后的 HTML 页面。
+- 文本预览限制为 1 MiB；超过 1 MiB 的 Markdown 和 HTML 以及源代码以带语法高亮的文本形式显示，而不是渲染后的 HTML 页面。
+- 图像最多按四个屏幕的大小解码，因此超大图像在最大缩放时细节会有所平滑。
 - EPUB 和 FB2 以 MuPDF 的分页布局显示；该布局可能与专用阅读器的布局不同。
 - OneNote 通过 Aspose.Note FOSS 的 PDF 导出显示；元素的位置可能与 Microsoft OneNote 中不同。
 - DWG 显示为模型空间（modelspace）在 XY 平面上的投影。ezdxf 引擎不支持 ACIS 对象和完整的 3D 渲染。
