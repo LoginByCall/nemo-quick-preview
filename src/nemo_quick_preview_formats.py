@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import threading
@@ -25,6 +26,11 @@ try:
     import pymupdf
 except ImportError:
     pymupdf = None
+
+try:
+    import olefile
+except ImportError:
+    olefile = None
 
 try:
     import rawpy
@@ -135,6 +141,39 @@ class DocumentRenderer:
             return list(page.get_text("words"))
         except Exception:
             return []
+
+
+class SheetRenderer:
+    """The single page LibreOffice made of a spreadsheet sheet, ready to render any part of it."""
+
+    def __init__(self, path: str):
+        if pymupdf is None:
+            raise RuntimeError(
+                "Для таблиц нужен MuPDF. Переустановите превью через install.sh "
+                "или установите python3-pymupdf."
+            )
+        self.document = pymupdf.open(path)
+        self.page_count = self.document.page_count
+        self.page = self.document[0]
+        self.width, self.height = self.page.rect.width, self.page.rect.height
+        self.display_list = self.page.get_displaylist()
+        # Every word of the sheet with its box in points and its block and line, in reading
+        # order: a run of rows is then a run of the list. For selecting text.
+        self.words = sorted(self.page.get_text("words"), key=lambda word: (word[1], word[0]))
+        self.tops = [word[1] for word in self.words]
+
+    def close(self):
+        self.document.close()
+
+    def render(self, left: float, top: float, right: float, bottom: float, scale: float):
+        """RGB samples of the part of the sheet inside the rectangle (points), at scale pixels
+        per point, as (samples, width, height)."""
+        pixmap = self.display_list.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale),
+            clip=pymupdf.Rect(left, top, right, bottom),
+            alpha=False,
+        )
+        return pixmap.samples, pixmap.width, pixmap.height
 
 
 class DjvuRenderer:
@@ -937,9 +976,12 @@ def spreadsheet_page_limit(path: str) -> int | None:
     return None
 
 
-def _pdf_export_filter(source: Path) -> str:
+def _pdf_export_filter(source: Path, single_page: bool = False) -> str:
     # A sheet prints to a page per ~45 rows: a 300 000-row workbook made LibreOffice render
     # 13 000 pages into a 1.3 GB PDF and the preview fail, so only the leading pages are exported.
+    if single_page:
+        options = json.dumps({"SinglePageSheets": {"type": "boolean", "value": True}})
+        return f"pdf:calc_pdf_Export:{options}"
     if spreadsheet_page_limit(str(source)) is not None:
         options = json.dumps({
             "PageRange": {"type": "string", "value": f"1-{SPREADSHEET_PAGE_LIMIT}"},
@@ -948,8 +990,8 @@ def _pdf_export_filter(source: Path) -> str:
     return "pdf"
 
 
-def convert_to_pdf(path: str, output_dir: str) -> str:
-    """Convert an office document to a validated PDF."""
+def convert_to_pdf(path: str, output_dir: str, single_page: bool = False) -> str:
+    """Convert an office document to a validated PDF; a spreadsheet with single_page as one page per sheet."""
     source = Path(path)
     kind = format_kind(path, "")
     if kind != "office":
@@ -964,7 +1006,7 @@ def convert_to_pdf(path: str, output_dir: str) -> str:
         raise RuntimeError(f"Не удалось создать каталог для PDF «{output_dir}»: {exc}") from exc
     output_path = output_directory / f"{source.stem}.pdf"
 
-    export_filter = _pdf_export_filter(source)
+    export_filter = _pdf_export_filter(source, single_page)
     try:
         result = _run_libreoffice(source, output_directory, export_filter)
     except ConversionStopped:
@@ -1002,7 +1044,34 @@ def _run_libreoffice(source: Path, output_directory: Path, target: str) -> subpr
 
 
 _ATTRIBUTE = re.compile(r"([\w:.-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
-_HIDDEN_STYLE = b"nemo-preview-hidden"
+_XLSX_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx"})
+_SHEETS_MEMBER = "xl/workbook.xml"
+_SHEET_TAG = rb"<sheet(?=[\s/>])"
+_RELS_MEMBER = "xl/_rels/workbook.xml.rels"
+_RELATIONSHIP_TAG = rb"<Relationship(?=[\s/>])"
+_ROW_NUMBER = re.compile(rb'\br="(\d+)"')
+_DIMENSION = re.compile(rb'<dimension\b[^>]*\bref="[A-Z]+\d+(?::([A-Z]+)\d+)?"')
+_PANE = re.compile(rb"<pane\b[^>]*>")
+_SHEET_VIEW = re.compile(rb"<sheetView\b[^>]*>")
+_VALUE = re.compile(rb"<(?:v|f|is|t)\b")
+_VALUED_CELL = re.compile(rb'<c\b[^>]*?\br="([A-Z]{1,3})\d+"[^>]*>(?=\s*<(?:v|f|is|t)\b)')
+_SHEET_AREA = re.compile(rb"(\$?)([A-Z]{1,3})(\$?)(\d+)(?::(\$?)([A-Z]{1,3})(\$?)(\d+))?")
+_AREA_ATTRIBUTES = (
+    rb'(<(?:dimension|autoFilter|sortState|conditionalFormatting|dataValidation)\b[^>]*?\b(?:ref|sqref)=")([A-Z\d:$ ,]+)(")',
+    rb"(<xm:sqref>)([A-Z\d:$ ,]+)(</xm:sqref>)",
+)
+_ODF_TABLE_PARTS = rb'<table:table(?=[\s/>])|<table:table-(column|row)(?=[\s/>])'
+_ODF_LENGTH = re.compile(rb'style:(?:column-width|row-height)="([\d.]+)(cm|mm|in|pt)"')
+_ODF_POINTS = {b"cm": 72 / 2.54, b"mm": 72 / 25.4, b"in": 72.0, b"pt": 1.0}
+SHEET_CELL_LIMIT = 100_000
+SHEET_STRAGGLER_GAP = 1000
+
+
+def _attributes(tag: str) -> dict[str, str]:
+    return {
+        name: unescape(double if double is not None else single)
+        for name, double, single in _ATTRIBUTE.findall(tag)
+    }
 
 
 def _start_tags(xml: bytes, pattern: bytes) -> list[tuple[int, int, bytes, dict[str, str]]]:
@@ -1022,11 +1091,7 @@ def _start_tags(xml: bytes, pattern: bytes) -> list[tuple[int, int, bytes, dict[
             position += 1
         end = position + 1
         tag = xml[match.start():end]
-        attributes = {
-            name: unescape(double if double is not None else single)
-            for name, double, single in _ATTRIBUTE.findall(tag.decode("utf-8"))
-        }
-        tags.append((match.start(), end, tag, attributes))
+        tags.append((match.start(), end, tag, _attributes(tag.decode("utf-8"))))
     return tags
 
 
@@ -1049,113 +1114,342 @@ def _replace_tags(xml: bytes, tags, replace) -> bytes:
     return b"".join(pieces)
 
 
-class _OoxmlSheets:
-    """Sheets of an OOXML workbook (XLSX): listed in xl/workbook.xml, hidden by their state."""
-
-    member = "xl/workbook.xml"
-    tag = rb"<sheet(?=[\s/>])"
-    name = "name"
-
-    def is_hidden(self, attributes: dict[str, str], xml: bytes) -> bool:
-        return attributes.get("state", "visible") != "visible"
-
-    def with_one_visible_sheet(self, xml: bytes, tags, keep: int) -> bytes:
-        def hide(position, tag, attributes):
-            return None if position == keep else _rewritten_tag(tag, {**attributes, "state": "hidden"})
-
-        def activate(position, tag, attributes):
-            return _rewritten_tag(tag, {**attributes, "activeTab": str(keep)})
-
-        xml = _replace_tags(xml, tags, hide)
-        # LibreOffice shows the active sheet again when it opens the copy: make the kept sheet active.
-        views = _start_tags(xml, rb"<workbookView(?=[\s/>])")
-        if views:
-            return _replace_tags(xml, views, activate)
-        return xml.replace(
-            b"<sheets>", b'<bookViews><workbookView activeTab="%d"/></bookViews><sheets>' % keep, 1
-        )
-
-
-class _OdfSheets:
-    """Sheets of an ODF spreadsheet (ODS): listed in content.xml, hidden by their table style."""
-
-    member = "content.xml"
-    tag = rb"<table:table(?=[\s/>])"
-    name = "table:name"
-
-    def is_hidden(self, attributes: dict[str, str], xml: bytes) -> bool:
-        return attributes.get("table:style-name") in _hidden_table_styles(xml)
-
-    def with_one_visible_sheet(self, xml: bytes, tags, keep: int) -> bytes:
-        def hide(position, tag, attributes):
-            if position == keep:
-                return None
-            return _rewritten_tag(tag, {**attributes, "table:style-name": _HIDDEN_STYLE.decode()})
-
-        style = (
-            b'<style:style style:name="' + _HIDDEN_STYLE + b'" style:family="table">'
-            b'<style:table-properties table:display="false"/></style:style>'
-        )
-        xml = _replace_tags(xml, tags, hide)
-        end = xml.find(b"</office:automatic-styles>")
-        if end >= 0:
-            return xml[:end] + style + xml[end:]
-        end = xml.find(b"<office:body>")
-        if end < 0:
-            raise RuntimeError("В таблице не найдены стили листов")
-        return xml[:end] + b"<office:automatic-styles>" + style + b"</office:automatic-styles>" + xml[end:]
-
-
-def _hidden_table_styles(xml: bytes) -> set[str]:
-    """Names of the table styles that hide their sheet."""
-    styles = _start_tags(xml, rb"<style:style(?=[\s/>])")
-    properties = _start_tags(xml, rb"<style:table-properties(?=[\s/>])")
-    hidden = set()
-    for _, end, tag, attributes in styles:
-        if tag.endswith(b"/>") or attributes.get("style:family") != "table":
-            continue
-        closing = xml.find(b"</style:style>", end)
-        for start, _, _, table_properties in properties:
-            if end <= start < closing:
-                if table_properties.get("table:display") == "false":
-                    hidden.add(attributes.get("style:name"))
-                break
-    return hidden
-
-
-_OOXML_SHEETS = _OoxmlSheets()
-_ODF_SHEETS = _OdfSheets()
-_ZIPPED_SHEETS = {
-    ".xlsx": _OOXML_SHEETS, ".xlsm": _OOXML_SHEETS, ".xltx": _OOXML_SHEETS,
-    ".ods": _ODF_SHEETS, ".ots": _ODF_SHEETS,
-}
-
-
-def _sheets(source: Path) -> list[tuple[str, bool]]:
-    """The name and the visibility of every sheet of a zip-based spreadsheet, in order."""
-    fmt = _ZIPPED_SHEETS[source.suffix.lower()]
-    with zipfile.ZipFile(source) as archive:
-        xml = archive.read(fmt.member)
+def _shown(tags) -> list[int]:
+    """The positions of the shown sheets among the sheet tags."""
     return [
-        (attributes.get(fmt.name, ""), not fmt.is_hidden(attributes, xml))
-        for _, _, _, attributes in _start_tags(xml, fmt.tag)
+        position for position, (_, _, _, attributes) in enumerate(tags)
+        if attributes.get("state", "visible") == "visible"
     ]
 
 
-def _with_one_visible_sheet(xml: bytes, fmt, visible_index: int) -> bytes:
-    """The workbook XML with every sheet hidden but one, counted among the sheets that are shown."""
-    tags = _start_tags(xml, fmt.tag)
-    shown = [position for position, (_, _, _, attributes) in enumerate(tags) if not fmt.is_hidden(attributes, xml)]
-    return fmt.with_one_visible_sheet(xml, tags, shown[visible_index])
+def _with_one_visible_sheet(xml: bytes, visible_index: int) -> bytes:
+    """The workbook XML with every sheet hidden but the shown one at visible_index.
+
+    The kept sheet is made active too: LibreOffice shows the active sheet again when it opens
+    the copy.
+    """
+    tags = _start_tags(xml, _SHEET_TAG)
+    keep = _shown(tags)[visible_index]
+
+    def hide(position, tag, attributes):
+        return None if position == keep else _rewritten_tag(tag, {**attributes, "state": "hidden"})
+
+    def activate(position, tag, attributes):
+        return _rewritten_tag(tag, {**attributes, "activeTab": str(keep)})
+
+    xml = _replace_tags(xml, tags, hide)
+    views = _start_tags(xml, rb"<workbookView(?=[\s/>])")
+    if views:
+        return _replace_tags(xml, views, activate)
+    return xml.replace(
+        b"<sheets>", b'<bookViews><workbookView activeTab="%d"/></bookViews><sheets>' % keep, 1
+    )
+
+
+def _alone(xml: bytes, visible_index: int) -> bytes:
+    """The workbook XML holding the shown sheet at visible_index alone, without the names that
+    belong to sheets, such as print areas."""
+    tags = _start_tags(xml, _SHEET_TAG)
+    keep = _shown(tags)[visible_index]
+    pieces, last = [], 0
+    for position, (start, end, _, _) in enumerate(tags):
+        if position != keep:
+            pieces += [xml[last:start]]
+            last = end
+    pieces.append(xml[last:])
+    local_name = rb'<definedName\b[^>]*\blocalSheetId="[^"]*"[^>]*?(?:/>|>.*?</definedName>)'
+    return re.sub(local_name, b"", b"".join(pieces), flags=re.S)
+
+
+def _sheet_parts(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
+    """The name and the zip member of every shown sheet of an XLSX workbook, in order."""
+    tags = _start_tags(archive.read(_SHEETS_MEMBER), _SHEET_TAG)
+    relationships = {
+        target.get("Id"): target.get("Target", "")
+        for _, _, _, target in _start_tags(archive.read(_RELS_MEMBER), _RELATIONSHIP_TAG)
+    }
+    parts = []
+    for position in _shown(tags):
+        attributes = tags[position][3]
+        relationship = next(value for key, value in attributes.items() if key == "id" or key.endswith(":id"))
+        member = relationships[relationship]
+        parts.append((attributes.get("name", ""), member.lstrip("/") if member.startswith("/") else "xl/" + member))
+    return parts
+
+
+_ODF_TABLES = rb"<config:config-item-map-named(?=[\s/>])"
+_ODF_ENTRY = rb"<config:config-item-map-entry(?=[\s/>])"
+_ODF_SPLIT = re.compile(
+    rb'<config:config-item\b[^>]*\bconfig:name="([A-Za-z]+Split(?:Mode|Position))"[^>]*>([^<]*)</config:config-item>'
+)
+_ODF_FROZEN = "2"  # the split mode of a frozen area
+_XLS_BOUNDSHEET = 0x0085  # where the records of a sheet start, and whether it is shown
+_XLS_WINDOW2 = 0x023E
+_XLS_PANE = 0x0041
+_XLS_EOF = 0x000A
+
+
+def frozen_panes(path: str) -> dict[str, tuple[int, int]]:
+    """The frozen (columns, rows) of every shown sheet of a spreadsheet that has any.
+
+    XLSX is read from its sheets, ODF from its view settings and XLS from its records: LibreOffice
+    loses the panes when it converts a workbook. shortcut: XLSB has no reader here, so its sheets
+    are shown without their frozen areas; upgrade when a file needs it.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix in (".ods", ".ots"):
+        return _odf_panes(path)
+    if suffix == ".xls":
+        return _xls_panes(_xls_stream(path))
+    if suffix == ".xlsb":
+        return {}  # its sheets are in a binary part nothing here reads
+    panes = {}
+    with zipfile.ZipFile(path) as archive:
+        for name, member in _sheet_parts(archive):
+            with archive.open(member) as stream:
+                pane = _PANE.search(stream.read(65536))
+            attributes = _attributes(pane.group(0).decode("utf-8")) if pane else {}
+            if attributes.get("state") in ("frozen", "frozenSplit"):
+                split = (_split(attributes.get("xSplit")), _split(attributes.get("ySplit")))
+                if split != (0, 0):
+                    panes[name] = split
+    return panes
+
+
+def _odf_panes(path: str) -> dict[str, tuple[int, int]]:
+    """The frozen (columns, rows) of every sheet of an ODF spreadsheet that has any, as the first
+    view of its settings tells them."""
+    with zipfile.ZipFile(path) as archive:
+        xml = archive.read("settings.xml")
+    for start, _, _, attributes in _start_tags(xml, _ODF_TABLES):
+        if attributes.get("config:name") == "Tables":
+            end = xml.find(b"</config:config-item-map-named>", start)
+            tables = xml[start:end if end >= 0 else len(xml)]
+            break
+    else:
+        return {}
+    entries = _start_tags(tables, _ODF_ENTRY)
+    panes = {}
+    for position, (start, end, _, attributes) in enumerate(entries):
+        stop = entries[position + 1][0] if position + 1 < len(entries) else len(tables)
+        items = {name.decode(): value.decode() for name, value in _ODF_SPLIT.findall(tables[end:stop])}
+        split = tuple(
+            _split(items.get(axis + "SplitPosition")) if items.get(axis + "SplitMode") == _ODF_FROZEN else 0
+            for axis in ("Horizontal", "Vertical")
+        )
+        if split != (0, 0):
+            panes.setdefault(attributes.get("config:name", ""), split)
+    return panes
+
+
+def _xls_records(stream: bytes, position: int = 0):
+    """The records from position on of an XLS workbook: (number, data), in order."""
+    while position + 4 <= len(stream):
+        number, length = struct.unpack_from("<HH", stream, position)
+        yield number, stream[position + 4:position + 4 + length]
+        position += 4 + length
+
+
+def _xls_panes(stream: bytes) -> dict[str, tuple[int, int]]:
+    """The frozen (columns, rows) of every shown sheet of the records of an XLS workbook."""
+    panes = {}
+    for number, data in _xls_records(stream):
+        if number != _XLS_BOUNDSHEET or len(data) < 8:
+            continue
+        start, flags, length, encoding = struct.unpack_from("<IHBB", data)
+        if flags & 0x03:  # hidden, or very hidden
+            continue
+        width = 2 if encoding & 1 else 1
+        name = data[8:8 + length * width].decode("utf-16-le" if width == 2 else "latin-1")
+        frozen, split = False, (0, 0)
+        for sheet_number, sheet_data in _xls_records(stream, start):
+            if sheet_number == _XLS_WINDOW2:
+                frozen = len(sheet_data) >= 2 and bool(sheet_data[0] & 0x08)  # fFrozen: a split pane is no frozen area
+            elif sheet_number == _XLS_PANE and len(sheet_data) >= 4:
+                split = struct.unpack_from("<HH", sheet_data)
+            elif sheet_number == _XLS_EOF:
+                break
+        if frozen and split != (0, 0):
+            panes[name] = split
+    return panes
+
+
+def _xls_stream(path: str) -> bytes:
+    """The records of an XLS workbook, which lie in a compound file; empty when they cannot be read."""
+    if olefile is None:
+        return b""
+    try:
+        with olefile.OleFileIO(path) as compound:
+            return compound.openstream("Workbook" if compound.exists("Workbook") else "Book").read()
+    except OSError:
+        return b""
+
+
+def _column_number(letters: bytes) -> int:
+    number = 0
+    for byte in letters:
+        number = number * 26 + byte - 64
+    return number
+
+
+def _column_name(number: int) -> bytes:
+    name = b""
+    while number:
+        number, digit = divmod(number - 1, 26)
+        name = bytes((65 + digit,)) + name
+    return name
+
+
+def _last_valued_column(xml: bytes) -> int:
+    """The last column holding a value, read from the cells: a sheet written in a stream carries no
+    dimension telling it."""
+    return max((_column_number(match.group(1)) for match in _VALUED_CELL.finditer(xml)), default=0)
+
+
+def _last_valued_row(xml: bytes) -> int:
+    """Where the last row of the sheet's data starts, or -1.
+
+    The rows come in order, so the worksheet is searched backwards over the styled but empty
+    rows, up to 4 MiB of them. A value further than SHEET_STRAGGLER_GAP rows below the rest, such
+    as a lone cell at the bottom of the workbook, is not data.
+    """
+    end = xml.find(b"</sheetData>")
+    position, skipped, found = (end if end >= 0 else len(xml)), 0, None
+    while skipped <= 4 << 20:
+        start = xml.rfind(b"<row ", 0, position)
+        if start < 0:
+            break
+        tag_end = xml.find(b">", start) + 1
+        number = _ROW_NUMBER.search(xml, start, tag_end) if _VALUE.search(xml, tag_end, position) else None
+        if number is not None:
+            if found is None or found[1] - int(number.group(1)) > SHEET_STRAGGLER_GAP:
+                found = (start, int(number.group(1)))
+            else:
+                break
+        skipped += position - start
+        position = start
+    return found[0] if found else -1
+
+
+def _cut_ranges(xml: bytes, rows: int, columns: int) -> bytes:
+    """The worksheet with the ranges of its formats, filters and validations kept to the last
+    valued row and column. Merged cells are left alone: they make LibreOffice print no more."""
+    def clamped(match):
+        if int(match.group(4)) > rows or _column_number(match.group(2)) > columns:
+            return b""  # altogether beyond the data
+        first = _column_name(min(_column_number(match.group(2)), columns)) + str(int(match.group(4))).encode()
+        if match.group(6) is None:
+            return first
+        last = _column_name(min(_column_number(match.group(6)), columns)) + str(min(int(match.group(8)), rows)).encode()
+        return first + b":" + last
+
+    def value(match):
+        return match.group(1) + b" ".join(_SHEET_AREA.sub(clamped, match.group(2)).split()) + match.group(3)
+
+    for pattern in _AREA_ATTRIBUTES:
+        xml = re.sub(pattern, value, xml)
+    return xml
+
+
+def _cut_after_last_value(xml: bytes) -> bytes:
+    """The worksheet without what follows its last valued row.
+
+    LibreOffice prints a sheet to the bottom of its used area, which formats and filters stretch
+    to the last row of the workbook in some files: the rows after that one go, and so does the end
+    of every range of formats, filters and merges.
+    """
+    last = _last_valued_row(xml)
+    if last < 0:
+        return xml
+    end = xml.find(b"</sheetData>")
+    next_row = xml.find(b"<row ", xml.find(b">", last) + 1, end if end >= 0 else len(xml))
+    if next_row >= 0:
+        xml = xml[:next_row] + xml[end:]
+    dimension = _DIMENSION.search(xml)
+    columns = _column_number(dimension.group(1)) if dimension and dimension.group(1) else 1 << 30
+    return _cut_ranges(xml, int(_ROW_NUMBER.search(xml, last).group(1)), columns)
+
+
+def _copy_workbook(source: Path, copy: Path, replacements: dict[str, bytes]) -> None:
+    """Copy the workbook to a new file, replacing the given members."""
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(copy, "w") as out:
+        for info in original.infolist():
+            if info.filename in replacements:
+                out.writestr(info, replacements[info.filename])
+            elif not info.is_dir():
+                with original.open(info) as reader, out.open(info, "w") as writer:
+                    shutil.copyfileobj(reader, writer)
+
+
+@dataclass(frozen=True)
+class SheetInfo:
+    rows: int             # the last row holding a value
+    columns: int          # the last column holding a value
+    frozen_rows: int      # the rows frozen at the top of the sheet in the spreadsheet
+    frozen_columns: int   # the columns frozen at its left
+    zoom: float = 1.0     # the zoom the sheet is shown at in the spreadsheet
+
+    @property
+    def fits(self) -> bool:
+        """Small enough to be shown as one continuous table instead of print pages."""
+        return 0 < self.rows * self.columns <= SHEET_CELL_LIMIT
+
+
+def _split(value: str | None) -> int:
+    return max(0, int(float(value))) if value else 0
+
+
+def _zoom(value: str | None) -> float:
+    """The zoom of a sheet view, given in percent, within what the preview can show."""
+    try:
+        return min(8.0, max(0.25, float(value) / 100))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def sheet_info(path: str, index: int) -> SheetInfo | None:
+    """What the shown sheet at index of an XLSX workbook holds; None when it does not tell."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read(_sheet_parts(archive)[index][1])
+    except (LookupError, OSError, RuntimeError, zipfile.BadZipFile):
+        return None
+    last = _last_valued_row(xml)
+    number = _ROW_NUMBER.search(xml, last) if last >= 0 else None
+    dimension = _DIMENSION.search(xml)
+    if dimension and dimension.group(1):
+        columns = _column_number(dimension.group(1))
+    else:
+        columns = _last_valued_column(xml)
+    pane = _PANE.search(xml)
+    attributes = _attributes(pane.group(0).decode("utf-8")) if pane else {}
+    frozen = attributes.get("state") in ("frozen", "frozenSplit")
+    view = _SHEET_VIEW.search(xml)
+    scale = _attributes(view.group(0).decode("utf-8")).get("zoomScale") if view else None
+    return SheetInfo(
+        int(number.group(1)) if number else 0,
+        columns,
+        _split(attributes.get("ySplit")) if frozen else 0,
+        _split(attributes.get("xSplit")) if frozen else 0,
+        _zoom(scale),
+    )
+
+
+def _sheets(source: Path) -> list[tuple[str, bool]]:
+    """The name and the visibility of every sheet of an XLSX workbook, in order."""
+    with zipfile.ZipFile(source) as archive:
+        tags = _start_tags(archive.read(_SHEETS_MEMBER), _SHEET_TAG)
+    return [(attributes.get("name", ""), attributes.get("state", "visible") == "visible")
+            for _, _, _, attributes in tags]
 
 
 def open_workbook(path: str, work_dir: str) -> tuple[str, list[str]]:
-    """The file to export the sheets of a spreadsheet from, and the names of its shown sheets.
+    """The XLSX file to export the sheets of a spreadsheet from, and the names of its shown sheets.
 
-    XLS and XLSB keep their sheets in a binary stream: LibreOffice first writes an XLSX copy of them.
+    XLS, XLSB and ODF workbooks are saved as XLSX by LibreOffice first: one format to read.
     """
     source = Path(path)
-    if source.suffix.lower() not in _ZIPPED_SHEETS:
+    if source.suffix.lower() not in _XLSX_SUFFIXES:
         _run_libreoffice(source, Path(work_dir), "xlsx")
         source = Path(work_dir) / f"{source.stem}.xlsx"
         if not source.is_file():
@@ -1164,25 +1458,108 @@ def open_workbook(path: str, work_dir: str) -> tuple[str, list[str]]:
 
 
 def convert_sheet(path: str, index: int, work_dir: str) -> str:
-    """PDF of one shown sheet of a zip-based spreadsheet.
+    """PDF holding one shown sheet of an XLSX workbook as a single page.
+
+    The copy LibreOffice reads holds that sheet alone and ends at its last valued row.
+    """
+    source = Path(path)
+    copy = Path(work_dir) / f"sheet-{index + 1}{source.suffix}"
+    try:
+        with zipfile.ZipFile(source) as archive:
+            _, member = _sheet_parts(archive)[index]
+            _copy_workbook(source, copy, {
+                _SHEETS_MEMBER: _alone(archive.read(_SHEETS_MEMBER), index),
+                member: _cut_after_last_value(archive.read(member)),
+            })
+        return convert_to_pdf(str(copy), work_dir, single_page=True)
+    finally:
+        copy.unlink(missing_ok=True)
+
+
+def convert_sheet_pages(path: str, index: int, work_dir: str) -> str:
+    """PDF of one shown sheet of an XLSX workbook, as print pages.
 
     Every other sheet is hidden in a copy of the workbook, and LibreOffice leaves hidden
     sheets out of a PDF export.
     """
     source = Path(path)
-    fmt = _ZIPPED_SHEETS[source.suffix.lower()]
     copy = Path(work_dir) / f"sheet-{index + 1}{source.suffix}"
     try:
-        with zipfile.ZipFile(source) as original, zipfile.ZipFile(copy, "w") as hidden:
-            for info in original.infolist():
-                if info.filename == fmt.member:
-                    hidden.writestr(info, _with_one_visible_sheet(original.read(info), fmt, index))
-                elif not info.is_dir():
-                    with original.open(info) as reader, hidden.open(info, "w") as writer:
-                        shutil.copyfileobj(reader, writer)
+        with zipfile.ZipFile(source) as archive:
+            workbook = _with_one_visible_sheet(archive.read(_SHEETS_MEMBER), index)
+        _copy_workbook(source, copy, {_SHEETS_MEMBER: workbook})
         return convert_to_pdf(str(copy), work_dir)
     finally:
         copy.unlink(missing_ok=True)
+
+
+def _odf_lengths(xml: bytes, family: bytes) -> dict[str, float]:
+    """Sizes in points of the ODF table-column or table-row styles; a collapsed one is 0."""
+    styles = _start_tags(xml, rb"<style:style(?=[\s/>])")
+    properties = _start_tags(xml, rb"<style:table-" + family + rb"-properties(?=[\s/>])")
+    lengths = {}
+    for _, end, _, attributes in styles:
+        if attributes.get("style:family") != "table-" + family.decode():
+            continue
+        closing = xml.find(b"</style:style>", end)
+        for start, _, tag, _ in properties:
+            if end <= start < closing:
+                length = _ODF_LENGTH.search(tag)
+                if length:
+                    lengths[attributes.get("style:name")] = (
+                        0.0 if b"collapse" in tag
+                        else float(length.group(1)) * _ODF_POINTS[length.group(2)]
+                    )
+                break
+    return lengths
+
+
+def _odf_frozen(xml: bytes, panes: dict[str, tuple[int, int]]) -> dict[str, tuple[float, float]]:
+    """Width and height in points of the frozen columns and rows of each sheet of panes."""
+    widths, heights = _odf_lengths(xml, b"column"), _odf_lengths(xml, b"row")
+    sizes = {}
+    name = None
+    for _, _, tag, attributes in _start_tags(xml, _ODF_TABLE_PARTS):
+        if tag.startswith(b"<table:table-column"):
+            if name in sizes and sizes[name][2] < panes[name][0]:
+                count = min(int(attributes.get("table:number-columns-repeated", 1)), panes[name][0] - sizes[name][2])
+                sizes[name][0] += count * (
+                    0.0 if attributes.get("table:visibility") == "collapse"
+                    else widths.get(attributes.get("table:style-name"), 0.889 * 72)
+                )
+                sizes[name][2] += count
+        elif tag.startswith(b"<table:table-row"):
+            if name in sizes and sizes[name][3] < panes[name][1]:
+                count = min(int(attributes.get("table:number-rows-repeated", 1)), panes[name][1] - sizes[name][3])
+                sizes[name][1] += count * (
+                    0.0 if attributes.get("table:visibility") == "collapse"
+                    else heights.get(attributes.get("table:style-name"), 0.1783 * 72)
+                )
+                sizes[name][3] += count
+        else:
+            name = attributes.get("table:name")
+            if name in panes:
+                sizes[name] = [0.0, 0.0, 0, 0]
+    return {name: (width, height) for name, (width, height, _, _) in sizes.items()}
+
+
+def frozen_sizes(path: str, source: str, work_dir: str, panes: dict[str, tuple[int, int]]) -> dict[str, tuple[float, float]]:
+    """Width and height in points of the frozen columns and rows of each sheet of panes, which
+    maps a sheet name to its (columns, rows).
+
+    An ODF workbook is read as it is; every other one is measured as the ODF workbook LibreOffice
+    saves source, the XLSX copy of it, as.
+    """
+    odf = Path(path)
+    if odf.suffix.lower() not in (".ods", ".ots"):
+        source = Path(source)
+        _run_libreoffice(source, Path(work_dir), "ods")
+        odf = Path(work_dir) / f"{source.stem}.ods"
+        if not odf.is_file():
+            raise RuntimeError(f"Преобразование завершилось, но файл «{odf.name}» отсутствует.")
+    with zipfile.ZipFile(odf) as archive:
+        return _odf_frozen(archive.read("content.xml"), panes)
+
 
 def _format_zip_modified(date_time: tuple[int, ...]) -> str:
     try:

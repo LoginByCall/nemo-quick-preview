@@ -37,6 +37,8 @@ class FakePixbuf:
 
 
 class FakePreview:
+    sheet = None
+
     pdf_selected_lines = PreviewWindow.pdf_selected_lines
 
     def pdf_page_size_pt(self, page_index):

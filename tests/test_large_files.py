@@ -1,4 +1,8 @@
+import contextlib
+import io
+import math
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -300,7 +304,7 @@ class ConversionTest(unittest.TestCase):
 
 
 class SpreadsheetExportTest(unittest.TestCase):
-    def convert(self, name, limited_export_fails=None):
+    def convert(self, name, limited_export_fails=None, single_page=False):
         """Run convert_to_pdf with LibreOffice stubbed; returns every export filter it asked for."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -317,12 +321,17 @@ class SpreadsheetExportTest(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(formats, "_run_conversion", fake):
-            formats.convert_to_pdf(str(source), directory.name)
+            formats.convert_to_pdf(str(source), directory.name, single_page=single_page)
         return attempts
 
     def test_spreadsheet_exports_the_leading_pages_only(self):
         self.assertEqual(self.convert("book.xlsx"), [
             'pdf:calc_pdf_Export:{"PageRange": {"type": "string", "value": "1-200"}}',
+        ])
+
+    def test_sheet_is_exported_as_a_single_page(self):
+        self.assertEqual(self.convert("book.xlsx", single_page=True), [
+            'pdf:calc_pdf_Export:{"SinglePageSheets": {"type": "boolean", "value": true}}',
         ])
 
     def test_documents_are_exported_whole(self):
@@ -352,7 +361,6 @@ class SpreadsheetExportTest(unittest.TestCase):
             self.convert("book.xlsx", formats.ConversionStopped)
 
 
-
 class SheetExportTest(unittest.TestCase):
     XLSX_HEAD = (b'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
                  b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">')
@@ -361,21 +369,72 @@ class SheetExportTest(unittest.TestCase):
                    b'<sheet name="A &amp; B" sheetId="2" state="hidden" r:id="rId2"/>'
                    b'<sheet name="Two &quot;q&quot;" sheetId="3" state="visible" r:id="rId3"/>'
                    b'<sheet name="X" sheetId="4" state="veryHidden" r:id="rId4"/>')
-    ODS_HEAD = (b'<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
-                b'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" '
-                b'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">')
-    ODS_STYLES = (b'<office:automatic-styles>'
-                  b'<style:style style:name="ta1" style:family="table">'
-                  b'<style:table-properties table:display="true"/></style:style>'
-                  b'<style:style style:name="ta2" style:family="table">'
-                  b'<style:table-properties table:display="false" style:writing-mode="lr-tb"/></style:style>'
+    XLSX_NAMES = (b'<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">One!$A$1:$C$9</definedName>'
+                  b'<definedName name="Total">Two!$A$1</definedName></definedNames>')
+    XLSX_RELS = (b'<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                 b'<Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/>'
+                 b'<Relationship Id="rId3" Target="worksheets/sheet3.xml"/>'
+                 b'<Relationship Id="rId4" Target="worksheets/sheet4.xml"/></Relationships>')
+    ONE = (b'<worksheet><dimension ref="A1:C9"/><sheetViews><sheetView zoomScale="85"><pane ySplit="2" '
+           b'topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData>'
+           b'<row r="1"><c r="A1" t="inlineStr"><is><t>head</t></is></c></row>'
+           b'<row r="2" spans="1:3"><c r="A2"><v>1</v></c><c r="C2"><v>2</v></c></row>'
+           b'<row r="5"><c r="B5"><v>3</v></c></row>'
+           b'<row r="6" spans="1:3"><c r="C6" s="1"/></row><row r="7"><c r="A7" s="1"/></row></sheetData>'
+           b'<autoFilter ref="A1:C9"/><conditionalFormatting sqref="A3:C9 A12:A12"/>'
+           b'<dataValidations count="1"><dataValidation sqref="D2:D9"/></dataValidations>'
+           b'<mergeCells><mergeCell ref="A8:C9"/></mergeCells></worksheet>')
+    TWO = (b'<worksheet><dimension ref="A1:B1048576"/><sheetViews><sheetView zoomScale="100"/></sheetViews>'
+           b'<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="3"><c r="B3"><v>2</v></c></row>'
+           b'<row r="1048576"><c r="G1048576" t="s"><v>7</v></c></row></sheetData></worksheet>')
+    HIDDEN_WITH_PANE = (b'<worksheet><sheetViews><sheetView><pane xSplit="1" ySplit="1" state="frozen"/>'
+                        b'</sheetView></sheetViews></worksheet>')
+    ODF_STYLES = (b'<office:automatic-styles>'
+                  b'<style:style style:name="co1" style:family="table-column">'
+                  b'<style:table-column-properties style:column-width="1.1575in"/></style:style>'
+                  b'<style:style style:name="co2" style:family="table-column">'
+                  b'<style:table-column-properties style:column-width="2.54cm"/></style:style>'
+                  b'<style:style style:name="ro1" style:family="table-row">'
+                  b'<style:table-row-properties style:row-height="0.2189in"/></style:style>'
+                  b'<style:style style:name="ro2" style:family="table-row">'
+                  b'<style:table-row-properties style:row-height="10mm"/></style:style>'
+                  b'<style:style style:name="ro3" style:family="table-row">'
+                  b'<style:table-row-properties style:row-height="0.2in" table:visibility="collapse"/></style:style>'
                   b'</office:automatic-styles>')
-    ODS_TABLES = (b'<table:table table:name="First" table:style-name="ta1">'
-                  b'<table:table-row><table:table-cell/></table:table-row></table:table>'
-                  b'<table:table table:name="Hidden &lt;&amp;&gt;" table:style-name="ta2"/>'
-                  b'<table:table table:name="Third" table:style-name="ta1"/>')
-    HIDDEN_STYLE = (b'<style:style style:name="nemo-preview-hidden" style:family="table">'
-                    b'<style:table-properties table:display="false"/></style:style>')
+    ODF_BODY = (b'<office:body><office:spreadsheet>'
+                b'<table:table table:name="Other"><table:table-column table:style-name="co2"/>'
+                b'<table:table-row table:style-name="ro1"/></table:table>'
+                b'<table:table table:name="One &amp; more"><table:table-column table:style-name="co1"/>'
+                b'<table:table-column table:style-name="co2" table:number-columns-repeated="2" '
+                b'table:visibility="collapse"/><table:table-column table:style-name="co2"/>'
+                b'<table:table-row table:style-name="ro1"/>'
+                b'<table:table-row table:style-name="ro2" table:number-rows-repeated="3"/>'
+                b'<table:table-row table:style-name="ro3"/></table:table>'
+                b'</office:spreadsheet></office:body>')
+
+    ODF_SETTINGS = (b'<office:settings><config:config-item-set config:name="ooo:view-settings">'
+                    b'<config:config-item-map-indexed config:name="Views"><config:config-item-map-entry>'
+                    b'<config:config-item-map-named config:name="Tables">'
+                    b'<config:config-item-map-entry config:name="One &amp; more">'
+                    b'<config:config-item config:name="CursorPositionX" config:type="int">0</config:config-item>'
+                    b'<config:config-item config:name="HorizontalSplitMode" config:type="short">2</config:config-item>'
+                    b'<config:config-item config:name="VerticalSplitMode" config:type="short">0</config:config-item>'
+                    b'<config:config-item config:name="HorizontalSplitPosition" config:type="int">2</config:config-item>'
+                    b'<config:config-item config:name="VerticalSplitPosition" config:type="int">7</config:config-item>'
+                    b'</config:config-item-map-entry>'
+                    b'<config:config-item-map-entry config:name="Two">'
+                    b'<config:config-item config:name="VerticalSplitMode" config:type="short">2</config:config-item>'
+                    b'<config:config-item config:name="VerticalSplitPosition" config:type="int">3</config:config-item>'
+                    b'<config:config-item config:name="HorizontalSplitMode" config:type="short">1</config:config-item>'
+                    b'<config:config-item config:name="HorizontalSplitPosition" config:type="int">1234</config:config-item>'
+                    b'</config:config-item-map-entry>'
+                    b'<config:config-item-map-entry config:name="Other">'
+                    b'<config:config-item config:name="VerticalSplitMode" config:type="short">0</config:config-item>'
+                    b'<config:config-item config:name="HorizontalSplitMode" config:type="short">0</config:config-item>'
+                    b'</config:config-item-map-entry>'
+                    b'</config:config-item-map-named></config:config-item-map-entry>'
+                    b'</config:config-item-map-indexed></config:config-item-set></office:settings>')
+
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -384,99 +443,340 @@ class SheetExportTest(unittest.TestCase):
 
     def xlsx(self, views=XLSX_VIEWS):
         path = self.directory / "book.xlsx"
+        workbook = self.XLSX_HEAD + views + b"<sheets>" + self.XLSX_SHEETS + b"</sheets>" + self.XLSX_NAMES + b"</workbook>"
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("[Content_Types].xml", "<Types/>")
-            archive.writestr("xl/workbook.xml",
-                             self.XLSX_HEAD + views + b"<sheets>" + self.XLSX_SHEETS + b"</sheets></workbook>")
-            archive.writestr("xl/worksheets/sheet1.xml", "<worksheet/>")
+            archive.writestr("xl/workbook.xml", workbook)
+            archive.writestr("xl/_rels/workbook.xml.rels", self.XLSX_RELS)
+            for number, sheet in enumerate((self.ONE, b"<worksheet/>", self.TWO, self.HIDDEN_WITH_PANE), 1):
+                archive.writestr(f"xl/worksheets/sheet{number}.xml", sheet)
         return path
 
-    def ods(self, styles):
-        path = self.directory / "book.ods"
-        body = b"<office:body><office:spreadsheet>" + self.ODS_TABLES + b"</office:spreadsheet></office:body>"
+    def ods(self, path, settings=b""):
         with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("content.xml", self.ODS_HEAD + styles + body + b"</office:document-content>")
-            archive.writestr("meta.xml", "<office:document-meta/>")
-        return path
+            archive.writestr("content.xml", b"<office:document-content>" + self.ODF_STYLES + self.ODF_BODY + b"</office:document-content>")
+            if settings:
+                archive.writestr("settings.xml", settings)
 
-    def sheet_attributes(self, xml, fmt):
-        return [attributes for _, _, _, attributes in formats._start_tags(xml, fmt.tag)]
+    def export(self, source, index, pages=False):
+        """Convert a sheet with LibreOffice stubbed out: every member of the copy it made, and
+        whether it asked for a single page."""
+        seen = {}
 
-    def export(self, source, index, member):
-        """Run convert_sheet with LibreOffice stubbed out: every member of the copy it made."""
-        members = {}
-
-        def fake(copy, work_dir):
+        def fake(copy, work_dir, single_page=False):
+            seen["single_page"] = single_page
             with zipfile.ZipFile(copy) as archive:
-                members.update({name: archive.read(name) for name in archive.namelist()})
+                seen.update({name: archive.read(name) for name in archive.namelist()})
             return str(Path(work_dir) / "sheet.pdf")
 
         original = Path(source).read_bytes()
         with mock.patch.object(formats, "convert_to_pdf", fake):
-            formats.convert_sheet(str(source), index, str(self.directory))
+            convert = formats.convert_sheet_pages if pages else formats.convert_sheet
+            convert(str(source), index, str(self.directory))
         self.assertEqual(Path(source).read_bytes(), original)  # the user's file is never touched
         self.assertEqual([path.name for path in self.directory.iterdir()], [Path(source).name])
-        self.assertIn(member, members)
-        return members
+        return seen
 
     def test_workbook_lists_its_shown_sheets_in_order(self):
         source, names = formats.open_workbook(str(self.xlsx()), str(self.directory))
         self.assertEqual((Path(source).name, names), ("book.xlsx", ["One", 'Two "q"']))
-        # ODF keeps the visibility of a sheet in its table style, not in the sheet element.
-        _, names = formats.open_workbook(str(self.ods(self.ODS_STYLES)), str(self.directory))
-        self.assertEqual(names, ["First", "Third"])
 
-    def test_sheet_export_hides_every_other_sheet(self):
-        members = self.export(self.xlsx(), 1, "xl/workbook.xml")
-        states = [attributes.get("state", "visible")
-                  for attributes in self.sheet_attributes(members["xl/workbook.xml"], formats._OOXML_SHEETS)]
-        self.assertEqual(states, ["hidden", "hidden", "visible", "hidden"])
-        # LibreOffice shows the active sheet again when it opens the copy: the exported sheet is active.
-        self.assertIn(b'activeTab="2"', members["xl/workbook.xml"])
-        self.assertEqual((members["[Content_Types].xml"], members["xl/worksheets/sheet1.xml"]),
-                         (b"<Types/>", b"<worksheet/>"))
-
-    def test_workbook_without_a_view_gets_the_exported_sheet_active(self):
-        members = self.export(self.xlsx(views=b""), 0, "xl/workbook.xml")
-        self.assertIn(b'<bookViews><workbookView activeTab="0"/></bookViews><sheets>', members["xl/workbook.xml"])
-
-    def test_odf_sheets_are_hidden_by_their_table_style(self):
-        members = self.export(self.ods(self.ODS_STYLES), 0, "content.xml")
-        styles = [attributes.get("table:style-name")
-                  for attributes in self.sheet_attributes(members["content.xml"], formats._ODF_SHEETS)]
-        self.assertEqual(styles, ["ta1", "nemo-preview-hidden", "nemo-preview-hidden"])
-        self.assertIn(self.HIDDEN_STYLE + b"</office:automatic-styles>", members["content.xml"])
-        self.assertEqual(members["meta.xml"], b"<office:document-meta/>")
-
-    def test_odf_workbook_without_styles_gets_them(self):
-        # With no styles in the document nothing marks the second sheet as hidden: the third is exported.
-        members = self.export(self.ods(b""), 2, "content.xml")
-        styles = [attributes.get("table:style-name")
-                  for attributes in self.sheet_attributes(members["content.xml"], formats._ODF_SHEETS)]
-        self.assertEqual(styles, ["nemo-preview-hidden", "nemo-preview-hidden", "ta1"])
-        self.assertIn(b"<office:automatic-styles>" + self.HIDDEN_STYLE
-                      + b"</office:automatic-styles><office:body>", members["content.xml"])
-
-    def test_legacy_workbook_is_read_from_an_xlsx_copy(self):
-        legacy = self.directory / "book.xls"
-        legacy.write_bytes(b"\xd0\xcf\x11\xe0binary")
+    def test_legacy_and_odf_workbooks_are_read_from_an_xlsx_copy(self):
         copy = self.xlsx().read_bytes()
+        for name in ("book.xls", "book.ods"):
+            legacy = self.directory / name
+            legacy.write_bytes(b"binary")
 
-        def fake(source, output_directory, target):
-            self.assertEqual(target, "xlsx")
-            (output_directory / "book.xlsx").write_bytes(copy)
-            return subprocess.CompletedProcess([], 0, "", "")
+            def fake(source, output_directory, target):
+                self.assertEqual(target, "xlsx")
+                (output_directory / "book.xlsx").write_bytes(copy)
+                return subprocess.CompletedProcess([], 0, "", "")
 
-        with mock.patch.object(formats, "_run_libreoffice", fake):
-            source, names = formats.open_workbook(str(legacy), str(self.directory))
-        self.assertEqual((Path(source).name, names), ("book.xlsx", ["One", 'Two "q"']))
+            with mock.patch.object(formats, "_run_libreoffice", fake):
+                source, names = formats.open_workbook(str(legacy), str(self.directory))
+            self.assertEqual((Path(source).name, names), ("book.xlsx", ["One", 'Two "q"']), name)
 
     def test_legacy_workbook_without_a_copy_is_reported(self):
-        legacy = self.directory / "book.xls"
+        legacy = self.directory / "book.ods"
         legacy.write_bytes(b"binary")
         with mock.patch.object(formats, "_run_libreoffice", lambda *args: None):
             with self.assertRaisesRegex(RuntimeError, "book.xlsx"):
                 formats.open_workbook(str(legacy), str(self.directory))
+
+    def test_sheet_tells_its_data_and_frozen_rows(self):
+        path = str(self.xlsx())
+        one = formats.sheet_info(path, 0)
+        self.assertEqual(
+            (one.rows, one.columns, one.frozen_rows, one.frozen_columns, one.zoom), (5, 3, 2, 0, 0.85)
+        )
+        self.assertTrue(one.fits)
+        # A stray cell at the bottom of the workbook is not data, and a hidden sheet is not listed.
+        two = formats.sheet_info(path, 1)
+        self.assertEqual((two.rows, two.columns, two.frozen_rows, two.zoom), (3, 2, 0, 1.0))
+        self.assertIsNone(formats.sheet_info(path, 5))
+        broken = self.directory / "broken.xlsx"
+        broken.write_bytes(b"not a zip")
+        self.assertIsNone(formats.sheet_info(str(broken), 0))
+        self.assertEqual(formats.frozen_panes(path), {"One": (0, 2)})
+
+    def test_sheet_without_a_dimension_is_measured_from_its_cells(self):
+        # A sheet written in a stream (openpyxl in write-only mode) carries no dimension.
+        path = self.directory / "streamed.xlsx"
+        with zipfile.ZipFile(self.xlsx()) as archive, zipfile.ZipFile(path, "w") as out:
+            for info in archive.infolist():
+                content = archive.read(info.filename)
+                if info.filename == "xl/worksheets/sheet1.xml":
+                    content = formats._DIMENSION.sub(b"", content)
+                out.writestr(info, content)
+        info = formats.sheet_info(str(path), 0)
+        self.assertEqual((info.rows, info.columns), (5, 3))  # the styled empty cells C6 and A7 add nothing
+        self.assertTrue(info.fits)
+
+    def test_sheet_too_large_for_one_page_keeps_its_print_pages(self):
+        path = self.xlsx()
+        rows = b"".join(
+            f'<row r="{number}"><c r="A{number}"><v>{number}</v></c></row>'.encode()
+            for number in range(1, 4001)
+        )
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("xl/workbook.xml", self.XLSX_HEAD + b"<sheets>" + self.XLSX_SHEETS + b"</sheets></workbook>")
+            archive.writestr("xl/_rels/workbook.xml.rels", self.XLSX_RELS)
+            archive.writestr("xl/worksheets/sheet1.xml", b'<worksheet><dimension ref="A1:AZ4000"/><sheetData>' + rows + b"</sheetData></worksheet>")
+        info = formats.sheet_info(str(path), 0)
+        self.assertEqual((info.rows, info.columns), (4000, 52))
+        self.assertFalse(info.fits)
+
+    def test_continuous_sheet_copy_holds_the_sheet_alone_and_ends_at_its_data(self):
+        copy = self.export(self.xlsx(), 0)
+        self.assertTrue(copy["single_page"])
+        workbook = copy["xl/workbook.xml"]
+        tags = formats._start_tags(workbook, formats._SHEET_TAG)
+        self.assertEqual([attributes["name"] for _, _, _, attributes in tags], ["One"])
+        self.assertNotIn(b"Print_Area", workbook)  # a print area would have only part of the sheet printed
+        self.assertIn(b'<definedName name="Total">Two!$A$1</definedName>', workbook)
+        sheet = copy["xl/worksheets/sheet1.xml"]
+        self.assertIn(b'<row r="5"><c r="B5"><v>3</v></c></row></sheetData>', sheet)  # the styled empty rows are gone
+        self.assertIn(b'<dimension ref="A1:C5"/>', sheet)
+        self.assertIn(b'<autoFilter ref="A1:C5"/>', sheet)
+        self.assertIn(b'<conditionalFormatting sqref="A3:C5"/>', sheet)  # what lies beyond the data is dropped
+        self.assertIn(b'<dataValidation sqref=""/>', sheet)
+        self.assertIn(b'<mergeCell ref="A8:C9"/>', sheet)  # merged cells make LibreOffice print no more
+        self.assertEqual(copy["[Content_Types].xml"], b"<Types/>")
+
+    def test_stray_cell_at_the_bottom_does_not_stretch_the_sheet(self):
+        sheet = self.export(self.xlsx(), 1)["xl/worksheets/sheet3.xml"]
+        self.assertIn(b'<row r="3"><c r="B3"><v>2</v></c></row></sheetData>', sheet)
+        self.assertIn(b'<dimension ref="A1:B3"/>', sheet)
+        self.assertNotIn(b"1048576", sheet)
+
+    def test_print_pages_copy_hides_the_other_sheets(self):
+        copy = self.export(self.xlsx(), 0, pages=True)
+        self.assertFalse(copy["single_page"])
+        tags = formats._start_tags(copy["xl/workbook.xml"], formats._SHEET_TAG)
+        self.assertEqual([attributes.get("state", "visible") for _, _, _, attributes in tags],
+                         ["visible", "hidden", "hidden", "hidden"])
+        # LibreOffice shows the active sheet again when it opens the copy: the exported sheet is active.
+        self.assertIn(b'activeTab="0"', copy["xl/workbook.xml"])
+        self.assertEqual(copy["xl/worksheets/sheet1.xml"], self.ONE)
+
+    def test_print_pages_copy_without_a_view_gets_the_exported_sheet_active(self):
+        copy = self.export(self.xlsx(views=b""), 0, pages=True)
+        self.assertIn(b'<bookViews><workbookView activeTab="0"/></bookViews><sheets>', copy["xl/workbook.xml"])
+
+    def test_frozen_areas_are_measured_by_libreoffice(self):
+        def fake(source, output_directory, target):
+            self.assertEqual(target, "ods")
+            self.assertEqual(Path(source).suffix, ".xlsx")  # the copy LibreOffice saved, not the user's file
+            self.ods(output_directory / "book.ods")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        panes = {"One & more": (2, 3), "Missing": (1, 1)}
+        with mock.patch.object(formats, "_run_libreoffice", fake):
+            sizes = formats.frozen_sizes("book.xls", str(self.xlsx()), str(self.directory), panes)
+        width, height = sizes["One & more"]
+        self.assertAlmostEqual(width, 1.1575 * 72, places=2)  # the collapsed column counts for nothing
+        self.assertAlmostEqual(height, 0.2189 * 72 + 2 * 10 * 72 / 25.4, places=2)  # two of the three equal rows
+        self.assertNotIn("Missing", sizes)
+
+    def test_odf_workbook_is_measured_as_it_is(self):
+        path = self.directory / "book.ods"
+        self.ods(path)
+        with mock.patch.object(formats, "_run_libreoffice", mock.Mock(side_effect=AssertionError("converted"))):
+            sizes = formats.frozen_sizes(str(path), "copy.xlsx", str(self.directory), {"One & more": (9, 9)})
+        width, height = sizes["One & more"]
+        self.assertAlmostEqual(width, 1.1575 * 72 + 2.54 * 72 / 2.54, places=2)
+        self.assertAlmostEqual(height, 0.2189 * 72 + 3 * 10 * 72 / 25.4, places=2)  # the collapsed row adds nothing
+
+    def test_frozen_areas_of_an_odf_workbook_come_from_its_view_settings(self):
+        path = self.directory / "book.ods"
+        self.ods(path, self.ODF_SETTINGS)
+        # Only a frozen split counts, not a split into independently scrolling parts.
+        self.assertEqual(formats.frozen_panes(str(path)), {"One & more": (2, 0), "Two": (0, 3)})
+
+    def test_frozen_areas_of_an_xls_workbook_come_from_its_records(self):
+        def record(number, data):
+            return struct.pack("<HH", number, len(data)) + data
+
+        def sheet(flags, pane):
+            stream = record(0x0809, struct.pack("<HH", 0x0600, 0x0010)) + record(0x023E, flags)
+            if pane is not None:
+                stream += record(0x0041, struct.pack("<HHHHB", *pane, 0))
+            return stream + record(0x000A, b"")
+
+        pane = (2, 1, 1, 2)  # 2 columns and 1 row frozen, the rest of the sheet starting at C2
+        sheets = [sheet(b"\xbe\x03", pane), sheet(b"\xb6\x00", pane), sheet(b"\xb6\x00", None)]
+        listing = ((0, b"Data"), (1, b"Gone"), (0, b"Plain"))  # the flags of a sheet that is hidden
+
+        def workbook(positions):
+            bounds = b"".join(
+                record(0x0085, struct.pack("<IH", position, hidden) + bytes([len(name), 0]) + name)
+                for position, (hidden, name) in zip(positions, listing)
+            )
+            return record(0x0809, struct.pack("<HH", 0x0600, 0x0005)) + bounds + b"".join(sheets)
+
+        listing_size = len(workbook([0, 0, 0])) - sum(map(len, sheets))  # the sheets follow the listing of them
+        positions = [listing_size, listing_size + len(sheets[0]), listing_size + len(sheets[0]) + len(sheets[1])]
+        self.assertEqual(formats._xls_panes(workbook(positions)), {"Data": (2, 1)})
+        self.assertEqual(formats._xls_panes(b""), {})
+        self.assertEqual(formats.frozen_panes(str(self.directory / "broken.xls")), {})
+        self.assertEqual(formats.frozen_panes(str(self.directory / "book.xlsb")), {})  # no reader, and no error either
+
+
+@unittest.skipIf(formats.pymupdf is None, "MuPDF is not installed")
+class SheetRendererTest(unittest.TestCase):
+    def test_parts_of_the_sheet_page_are_rendered_and_its_words_listed_in_reading_order(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "sheet.pdf"
+        document = formats.pymupdf.open()
+        page = document.new_page(width=200, height=100)
+        page.insert_text((10, 20), "second row")
+        page.insert_text((10, 90), "first")
+        document.save(str(path))
+        document.close()
+        renderer = formats.SheetRenderer(str(path))
+        self.addCleanup(renderer.close)
+        self.assertEqual((renderer.page_count, round(renderer.width), round(renderer.height)), (1, 200, 100))
+        self.assertEqual([word[4] for word in renderer.words], ["second", "row", "first"])
+        self.assertEqual(renderer.tops, sorted(renderer.tops))
+        samples, width, height = renderer.render(0, 0, 100, 50, 2)
+        self.assertEqual((width, height, len(samples)), (200, 100, 200 * 100 * 3))
+        self.assertEqual(samples[:3], b"\xff\xff\xff")  # paper is white where nothing is drawn
+
+    def test_sheet_made_of_print_pages_is_not_shown_as_one_table(self):
+        # LibreOffice older than 7.4 exports a sheet as print pages even when asked for one page.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "sheet.pdf"
+        document = formats.pymupdf.open()
+        for _ in range(3):
+            document.new_page(width=200, height=100)
+        document.save(str(path))
+        document.close()
+        viewer = SimpleNamespace(finish_sheet_table=mock.Mock())
+        workbook = SimpleNamespace(pdfs={0: nqp.SheetDocument(str(path))}, names=["Data"])
+        handed = []
+        with mock.patch.object(nqp.GLib, "idle_add", lambda function, *args: handed.append((function, args))):
+            nqp.PreviewWindow.load_sheet_table_worker(viewer, workbook, 0, None, 1)
+        self.assertEqual(handed, [(viewer.finish_sheet_table, (workbook, 0, None, 1, False, None))])
+
+
+class FakeSheet:
+    width, height = 800.0, 2000.0
+    words = [  # x0, y0, x1, y1, word, block, line: LibreOffice writes every cell as a block of its own
+        (5.0, 100.0, 30.0, 112.0, "Date", 1, 0), (60.0, 100.0, 95.0, 112.0, "Amount", 2, 0),
+        (5.0, 130.0, 30.0, 142.0, "01", 3, 0), (40.0, 130.0, 60.0, 142.0, "02", 3, 0),
+        (80.0, 130.0, 99.0, 142.0, "10", 4, 0), (5.0, 1000.0, 30.0, 1012.0, "far", 5, 0),
+    ]
+    tops = [100.0, 100.0, 130.0, 130.0, 130.0, 1000.0]
+
+
+class SheetViewTest(unittest.TestCase):
+    def view(self, frozen=(0.0, 128.0), width=1400, height=800, scale=1):
+        view = nqp.SheetView(FakeSheet(), *frozen)
+        view.configure(width, height, scale)
+        return view
+
+    @staticmethod
+    def placed(view, x0, y0, x1, y1):
+        name, box = view.place(x0, y0, x1, y1)
+        return name, None if box is None else tuple(round(value, 2) for value in box)
+
+    def test_frozen_rows_stay_while_the_sheet_scrolls_under_them(self):
+        view = self.view()
+        body, head, side, corner = view.regions()
+        self.assertEqual(head, (0, 0, 1400, 171, 0, 0))  # 128 points are 171 pixels at 96 dpi
+        self.assertEqual(body, (0, 171, 1400, 629, 0, 171))  # the sheet starts under the frozen rows
+        self.assertEqual((side, corner), ((0, 171, 0, 629, 0, 171), (0, 0, 0, 171, 0, 0)))
+        self.assertTrue(view.scroll(0, 500, 1400, 800, 1))
+        body, head, _, _ = view.regions()
+        self.assertEqual(head, (0, 0, 1400, 171, 0, 0))
+        self.assertEqual(body[4:], (0, 671))
+
+    def test_frozen_columns_stay_at_the_left(self):
+        view = self.view(frozen=(100.0, 128.0), width=800)
+        view.scroll(150, 500, 800, 800, 1)
+        body, head, side, corner = view.regions()
+        self.assertEqual(corner, (0, 0, 133, 171, 0, 0))
+        self.assertEqual(side[4:], (0, 671))
+        self.assertEqual(head, (133, 0, 667, 171, 283, 0))
+        self.assertEqual(body[4:], (283, 671))
+
+    def test_scrolling_stops_at_the_frozen_area_and_the_edges_of_the_sheet(self):
+        view = self.view()
+        self.assertFalse(view.scroll(0, -60, 1400, 800, 1))  # the frozen rows are never scrolled under
+        self.assertFalse(view.scroll(5000, 0, 1400, 800, 1))  # narrower than the view
+        self.assertEqual(view.offset, [0.0, 128.0])
+        view.scroll(0, 10_000_000, 1400, 800, 1)
+        self.assertEqual(round(view.offset[1] * view.pixels_per_point), math.ceil(2000 * 96 / 72) - 629)
+        self.assertFalse(view.scroll(0, 60, 1400, 800, 1))
+
+    def test_zoom_scales_the_sheet_around_the_centre_of_the_view(self):
+        view = self.view()
+        view.scroll(0, 300, 1400, 800, 1)
+        centre = view.offset[1] + 629 / view.pixels_per_point / 2
+        view.zoom_to(2.0, 1400, 800, 1)
+        self.assertEqual((view.tiles, view.frozen_px), ({}, (0, 341)))
+        self.assertAlmostEqual(view.offset[1] + (800 - 341) / view.pixels_per_point / 2, centre)
+        self.assertEqual(view.natural_size(), (2134, 5334))
+
+    def test_rectangle_of_the_canvas_maps_onto_the_parts_of_the_sheet(self):
+        view = self.view()
+        view.scroll(0, 100, 1400, 800, 1)
+        bottom = 171 / view.pixels_per_point  # the frozen rows end 171 pixels down
+        self.assertEqual(view.sheet_rects(0, 100, 96, 300), [(0.0, 203.25, 72.0, 300.0), (0.0, 75.0, 72.0, bottom)])
+        self.assertEqual(view.sheet_rects(0, 100, 96, 160), [(0.0, 75.0, 72.0, 120.0)])
+        self.assertEqual(view.sheet_rects(2000, 100, 2100, 300), [])
+        self.assertEqual(self.placed(view, 0, 100, 30, 112), ("head", (0.0, 133.33, 40.0, 16.0)))
+        self.assertEqual(self.placed(view, 0, 130, 30, 142), ("body", (0.0, 73.33, 40.0, 16.0)))
+        self.assertEqual(view.place(0, 3000, 30, 3012), (None, None))
+
+    def test_words_inside_a_rectangle_become_tab_separated_lines(self):
+        view = self.view()
+        self.assertEqual(nqp.SheetView.text_of(view.words_inside([(0, 95, 120, 145)])), "Date\tAmount\n01 02\t10")
+        self.assertEqual(nqp.SheetView.text_of(view.words_inside([(0, 990, 50, 1020)])), "far")
+        self.assertEqual(view.words_inside([]), [])
+
+
+class SheetPositionTest(unittest.TestCase):
+    """Where the viewer left a sheet shown as a table, as the sidecar tells it."""
+
+    def test_scrolled_position_comes_from_the_sidecar(self):
+        self.assertEqual(PreviewWindow.sidecar_offset({"sheet": 1, "offset": [12, 345.5]}), (12.0, 345.5))
+        self.assertIsNone(PreviewWindow.sidecar_offset({"sheet": 1, "page": 3}))  # left at its top, or shown as pages
+
+    def test_unusable_scrolled_position_is_dropped(self):
+        for offset in ([12], [12, 345.5, 3], [-1, 0], [0, "12"], [0, None], [0, float("inf")], [0, float("nan")], [True, 2], "12 345"):
+            with self.subTest(offset=offset), contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(PreviewWindow.sidecar_offset({"offset": offset}))
+
+    def test_saved_position_tells_the_sheet_and_how_far_it_was_scrolled(self):
+        viewer = SimpleNamespace(
+            pdf_page_index=0, zoom=0.8, workbook=SimpleNamespace(active=2), sheet=SimpleNamespace(offset=[30.004, 900]),
+            pdf_sidecar_path="sidecar", pdf_content_hash="hash", save_sidecar=mock.Mock(),
+        )
+        PreviewWindow.save_pdf_position(viewer)
+        viewer.save_sidecar.assert_called_once_with("sidecar", "hash", {"page": 1, "zoom": 0.8, "sheet": 2, "offset": [30.0, 900.0]})
 
 
 class TableReadTest(unittest.TestCase):

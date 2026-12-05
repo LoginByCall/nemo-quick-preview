@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """D-Bus quick previewer for common file formats in Nemo."""
 
+import bisect
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from functools import partial
+import cairo
 
 import gi
 
@@ -31,8 +33,14 @@ from nemo_quick_preview_formats import (
     MAX_TEXT_LINE_CHARS,
     open_document_renderer,
     cancel_conversions,
-    convert_to_pdf,
+    SheetRenderer,
+    ConversionStopped,
+    convert_sheet_pages,
     convert_sheet,
+    convert_to_pdf,
+    frozen_panes,
+    frozen_sizes,
+    sheet_info,
     convert_ai_to_pdf,
     convert_onenote_to_pdf,
     format_kind,
@@ -80,6 +88,227 @@ PAGE_CACHE_MARGIN = 16
 ROWS_PER_SLICE = 2000
 
 
+class SheetDocument:
+    """The PDF made of a spreadsheet sheet, and what the sheet holds; None when it was made as
+    print pages."""
+
+    def __init__(self, pdf, info=None):
+        self.pdf = pdf
+        self.info = info
+
+
+class SheetView:
+    """A spreadsheet sheet shown as one continuous table.
+
+    The sheet is the single page of a PDF LibreOffice made of it. Only what is visible is
+    rendered from the page's display list, in tiles wider than the viewport so that scrolling
+    mostly just moves them; the frozen rows and columns stay at the top and at the left.
+    """
+
+    MARGIN = 240  # device pixels rendered beyond the viewport
+    PARTS = ("body", "head", "side", "corner")
+
+    def __init__(self, renderer, frozen_width, frozen_height):
+        self.renderer = renderer
+        self.frozen = (frozen_width, frozen_height)  # points
+        self.offset = [frozen_width, frozen_height]  # the sheet point, in points, at the top left of the scrolling part
+        self.zoom = 1.0
+        self.tiles = {}
+        self.pixels_per_point = 0.0
+        self.view = (0, 0)
+        self.size = (0, 0)        # the sheet in device pixels
+        self.frozen_px = (0, 0)   # the frozen columns and rows in device pixels
+
+    def natural_size(self):
+        """The sheet in screen pixels at its zoom: what the window is sized to."""
+        factor = self.zoom * 96 / 72
+        return math.ceil(self.renderer.width * factor), math.ceil(self.renderer.height * factor)
+
+    def configure(self, width, height, scale_factor):
+        """Fit to a viewport of width × height device pixels on a window of scale_factor."""
+        pixels_per_point = self.zoom * 96 / 72 * scale_factor
+        if pixels_per_point != self.pixels_per_point:
+            self.pixels_per_point = pixels_per_point
+            self.tiles.clear()
+        self.view = (width, height)
+        self.size = (
+            math.ceil(self.renderer.width * pixels_per_point),
+            math.ceil(self.renderer.height * pixels_per_point),
+        )
+        # Keep half of the viewport to the scrolling part even when the frozen area is large.
+        frozen_x = min(round(self.frozen[0] * pixels_per_point), width // 2)
+        frozen_y = min(round(self.frozen[1] * pixels_per_point), height // 2)
+        self.frozen_px = (frozen_x, frozen_y)
+        # The scrolling part starts right under the frozen rows and right of the frozen columns.
+        limit_x = max(self.frozen[0], self.renderer.width - (width - frozen_x) / pixels_per_point)
+        limit_y = max(self.frozen[1], self.renderer.height - (height - frozen_y) / pixels_per_point)
+        self.offset[0] = min(max(self.frozen[0], self.offset[0]), limit_x)
+        self.offset[1] = min(max(self.frozen[1], self.offset[1]), limit_y)
+
+    def regions(self):
+        """The parts of the canvas as (x, y, width, height, sheet x, sheet y) in device pixels:
+        the scrolling part, the frozen rows, the frozen columns and their corner.
+
+        The sheet point shown at the top left of a part is sheet x, sheet y.
+        """
+        width, height = self.view
+        frozen_x, frozen_y = self.frozen_px
+        origin_x, origin_y = (round(value * self.pixels_per_point) for value in self.offset)
+        return (
+            (frozen_x, frozen_y, width - frozen_x, height - frozen_y, origin_x, origin_y),
+            (frozen_x, 0, width - frozen_x, frozen_y, origin_x, 0),
+            (0, frozen_y, frozen_x, height - frozen_y, 0, origin_y),
+            (0, 0, frozen_x, frozen_y, 0, 0),
+        )
+
+    def tile(self, name, x0, y0, x1, y1):
+        """The tile holding the part (x0, y0)–(x1, y1) of the sheet: its top left on the sheet
+        and its pixels. A tile is rendered with a margin, so that scrolling mostly just moves it."""
+        tile = self.tiles.get(name)
+        if tile is None or not (tile[0] <= x0 and tile[1] <= y0 and tile[2] >= x1 and tile[3] >= y1):
+            left, top = max(0, x0 - self.MARGIN), max(0, y0 - self.MARGIN)
+            right, bottom = min(self.size[0], x1 + self.MARGIN), min(self.size[1], y1 + self.MARGIN)
+            ppp = self.pixels_per_point
+            # A third of a pixel inside the tile: the pixels rendered are exactly those of the tile.
+            samples, width, height = self.renderer.render(
+                (left + 0.3) / ppp, (top + 0.3) / ppp, (right - 0.3) / ppp, (bottom - 0.3) / ppp, ppp
+            )
+            pixbuf = GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(samples), GdkPixbuf.Colorspace.RGB, False, 8, width, height, width * 3
+            )
+            tile = self.tiles[name] = (left, top, right, bottom, pixbuf)
+        return tile[0], tile[1], tile[4]
+
+    def draw(self, context, width, height, scale_factor, highlighted=()):
+        """Paint the sheet into the context, which is width × height device pixels, with the
+        highlighted words (their boxes in points) over it."""
+        self.configure(width, height, scale_factor)
+        context.save()
+        # From here on everything is in device pixels: a unit of the context would be a logical
+        # pixel, which is scale_factor of them wide. The window's own place is kept.
+        matrix = context.get_matrix()
+        context.set_matrix(cairo.Matrix(1 / scale_factor, 0, 0, 1 / scale_factor, matrix.x0, matrix.y0))
+        boxes = {}
+        for name, region in zip(self.PARTS, self.regions()):
+            canvas_x, canvas_y, view_w, view_h, x, y = region
+            need_w, need_h = min(view_w, self.size[0] - x), min(view_h, self.size[1] - y)
+            if need_w > 0 and need_h > 0:
+                tile_x, tile_y, pixbuf = self.tile(name, x, y, x + need_w, y + need_h)
+                context.save()
+                context.rectangle(canvas_x, canvas_y, view_w, view_h)
+                context.clip()
+                Gdk.cairo_set_source_pixbuf(context, pixbuf, canvas_x + tile_x - x, canvas_y + tile_y - y)
+                context.paint()
+                context.restore()
+            boxes[name] = (region, [])
+        for word in highlighted:
+            name, box = self.place(word[0], word[1], word[2], word[3])
+            if name is not None:
+                boxes[name][1].append(box)
+        context.set_source_rgba(0.2, 0.4, 0.95, 0.35)
+        for region, rects in boxes.values():
+            if rects:
+                context.save()
+                context.rectangle(*region[:4])
+                context.clip()
+                for rect in rects:
+                    context.rectangle(*rect)
+                context.fill()
+                context.restore()
+        context.restore()
+
+    def place(self, x0, y0, x1, y1):
+        """The part of the canvas that shows a box of the sheet (points), and the box on the
+        canvas in device pixels; None for a box beyond the sheet."""
+        ppp = self.pixels_per_point
+        if y1 > self.renderer.height + 0.5 or x1 > self.renderer.width + 0.5:
+            return None, None
+        if y1 <= self.frozen[1] + 0.5:
+            name = "corner" if x1 <= self.frozen[0] + 0.5 else "head"
+        elif x1 <= self.frozen[0] + 0.5:
+            name = "side"
+        else:
+            name = "body"
+        canvas_x, canvas_y, _, _, sheet_x, sheet_y = self.regions()[self.PARTS.index(name)]
+        box = (
+            canvas_x + x0 * ppp - sheet_x, canvas_y + y0 * ppp - sheet_y,
+            (x1 - x0) * ppp, (y1 - y0) * ppp,
+        )
+        return name, box
+
+    def sheet_rects(self, left, top, right, bottom):
+        """The parts of the sheet, in points, shown inside a rectangle of the canvas (device pixels)."""
+        ppp = self.pixels_per_point
+        rects = []
+        for canvas_x, canvas_y, view_w, view_h, sheet_x, sheet_y in self.regions():
+            x0, y0 = max(left, canvas_x), max(top, canvas_y)
+            x1, y1 = min(right, canvas_x + view_w), min(bottom, canvas_y + view_h)
+            if x1 > x0 and y1 > y0:
+                rects.append((
+                    max(0.0, (sheet_x + x0 - canvas_x) / ppp),
+                    max(0.0, (sheet_y + y0 - canvas_y) / ppp),
+                    min(float(self.renderer.width), (sheet_x + x1 - canvas_x) / ppp),
+                    min(float(self.renderer.height), (sheet_y + y1 - canvas_y) / ppp),
+                ))
+        return rects
+
+    def words_inside(self, rects):
+        """The words of the sheet inside any of the rectangles (points), in reading order."""
+        if not rects:
+            return []
+        words, tops = self.renderer.words, self.renderer.tops
+        # The words are in reading order: only those lying in the rows of the rectangle are looked at.
+        low = bisect.bisect_left(tops, min(rect[1] for rect in rects) - 100)
+        high = bisect.bisect_right(tops, max(rect[3] for rect in rects))
+        return [
+            word for word in words[low:high]
+            if any(word[0] < rect[2] and word[2] > rect[0] and word[1] < rect[3] and word[3] > rect[1]
+                   for rect in rects)
+        ]
+
+    @staticmethod
+    def text_of(words):
+        """The words as text: a line for every row of the sheet, the cells separated by tabs."""
+        lines = []
+        previous = None
+        for word in words:
+            if previous is None or abs(word[1] - previous[1]) > 3:
+                lines.append([word[4]])
+            else:
+                lines[-1].append((" " if word[5:7] == previous[5:7] else "\t") + word[4])
+            previous = word
+        return "\n".join("".join(parts) for parts in lines)
+
+    def scroll(self, dx, dy, width, height, scale_factor):
+        """Move the sheet by dx, dy device pixels; whether it moved."""
+        before = tuple(self.offset)
+        ppp = self.zoom * 96 / 72 * scale_factor
+        # Whole pixels only, so that the text is drawn the same way wherever the sheet is.
+        if dx:
+            self.offset[0] = (round(self.offset[0] * ppp) + dx) / ppp
+        if dy:
+            self.offset[1] = (round(self.offset[1] * ppp) + dy) / ppp
+        self.configure(width, height, scale_factor)
+        return tuple(self.offset) != before
+
+    def zoom_to(self, zoom, width, height, scale_factor):
+        """Set the zoom, keeping the sheet point under the centre of the scrolling part where it is."""
+        self.configure(width, height, scale_factor)
+        frozen_x, frozen_y = self.frozen_px
+        centre = (
+            self.offset[0] + (width - frozen_x) / self.pixels_per_point / 2,
+            self.offset[1] + (height - frozen_y) / self.pixels_per_point / 2,
+        )
+        self.zoom = zoom
+        self.configure(width, height, scale_factor)
+        frozen_x, frozen_y = self.frozen_px
+        self.offset = [
+            centre[0] - (width - frozen_x) / self.pixels_per_point / 2,
+            centre[1] - (height - frozen_y) / self.pixels_per_point / 2,
+        ]
+        self.configure(width, height, scale_factor)
+
+
 class Workbook:
     """The sheets of an open spreadsheet and the PDFs the viewed ones were converted to."""
 
@@ -88,12 +317,18 @@ class Workbook:
         self.source = source        # the file its sheets are exported from
         self.names = names          # the sheets that are not hidden
         self.directory = directory  # TemporaryDirectory for the converted sheets and their pages
-        self.pdfs = {}              # sheet index -> converted PDF
-        self.pages = {}             # sheet index -> the page the viewer left the sheet at
+        self.pdfs = {}              # sheet index -> SheetDocument
+        self.pages = {}             # sheet index -> where the viewer left the sheet: a page or a scroll position
         self.active = 0
         self.pending = None         # the sheet being converted for the viewer, if any
         self.request = 0            # the sheet conversion asked for last
         self.switched = False       # whether the viewer moved to another sheet
+        self.sidecar_path = None    # where the settings of the workbook are saved, with its content hash
+        self.content_hash = None
+        self.data = {}
+        self.panes = {}             # sheet name -> (frozen columns, frozen rows)
+        self.frozen = {}            # sheet name -> (width, height) of those in points, once measured
+        self.measuring = None       # the thread having LibreOffice measure them
 
     @property
     def has_tabs(self):
@@ -103,6 +338,33 @@ class Workbook:
     def current(self):
         """The sheet the viewer is on: the one it is switching to, while it is being converted."""
         return self.active if self.pending is None else self.pending
+
+    def measure(self, path, source, directory):
+        """Have the frozen rows and columns of the sheets measured in the background."""
+        try:
+            self.panes = frozen_panes(path)  # the user's file: LibreOffice loses the panes when it converts it
+        except (LookupError, OSError, RuntimeError) as error:
+            print(f"Не удалось найти закреплённые области: {error}", file=sys.stderr)
+            return
+        if self.panes:
+            self.measuring = threading.Thread(
+                target=self.finish_measuring, args=(path, source, directory), daemon=True
+            )
+            self.measuring.start()
+
+    def finish_measuring(self, path, source, directory):
+        try:
+            self.frozen = frozen_sizes(path, source, directory, self.panes)
+        except ConversionStopped:
+            pass  # the workbook was closed meanwhile
+        except Exception as error:
+            print(f"Не удалось измерить закреплённые области: {error}", file=sys.stderr)
+
+    def frozen_size(self, name):
+        """The (width, height) in points of the frozen columns and rows of a sheet."""
+        if self.measuring is not None:
+            self.measuring.join()
+        return self.frozen.get(name, (0.0, 0.0))
 
 
 class PreviewWindow(Gtk.Window):
@@ -143,6 +405,8 @@ class PreviewWindow(Gtk.Window):
         self.table_anchor = None
         self.font_temp_dir = None
         self.pdf_drawing_area = None
+        self.sheet = None
+        self.sheet_position_timeout_id = 0
         self.pdf_reflowable = False
         self.pdf_render_lock = threading.RLock()
         self.pdf_text_document = None
@@ -434,6 +698,9 @@ class PreviewWindow(Gtk.Window):
         if self.continuous_page_timeout_id:
             GLib.Source.remove(self.continuous_page_timeout_id)
             self.continuous_page_timeout_id = 0
+        if self.sheet_position_timeout_id:
+            GLib.Source.remove(self.sheet_position_timeout_id)
+            self.sheet_position_timeout_id = 0
         self.pdf_path = None
         self.pdf_page_count = 0
         self.pdf_page_index = 0
@@ -478,6 +745,8 @@ class PreviewWindow(Gtk.Window):
 
     def replace_content(self, widget):
         self.stop_playback()
+        self.save_sheet_position()
+        self.close_sheet()
         self.clear_pdf()
         self.clear_font()
         self.image_pixbuf = None
@@ -542,6 +811,10 @@ class PreviewWindow(Gtk.Window):
         dx, dy = self.scroll_deltas(event)
         if dx == 0 and dy == 0:
             return True
+        if self.sheet is not None:
+            factor = widget.get_scale_factor()
+            self.scroll_sheet(widget, dx * factor, dy * factor)
+            return True
         if self.continuous:
             self.scroll_continuous(dx, dy)
         elif self.pdf_path is not None:
@@ -582,7 +855,7 @@ class PreviewWindow(Gtk.Window):
 
     def on_canvas_button_press(self, widget, event):
         if self.event_button_number(event) == 1:
-            if self.pdf_path is not None:
+            if self.pdf_path is not None or self.sheet is not None:
                 self.pdf_selecting = True
                 self.pdf_select_origin = (event.x, event.y)
                 self.pdf_select_current = (event.x, event.y)
@@ -632,6 +905,8 @@ class PreviewWindow(Gtk.Window):
         return True
 
     def draw_image(self, widget, cairo_context):
+        if self.sheet is not None:
+            return self.draw_sheet(widget, cairo_context)
         if self.continuous:
             return self.draw_continuous(widget, cairo_context)
         if self.image_pixbuf is None:
@@ -695,6 +970,8 @@ class PreviewWindow(Gtk.Window):
         zoom = max(0.25, min(8.0, self.zoom * (1.25 if direction > 0 else 0.8)))
         if zoom == self.zoom:
             return True
+        if self.sheet is not None:
+            return self.change_sheet_zoom(zoom)
         source_path = (
             Gio.File.new_for_uri(self.current_uri).get_path()
             if self.current_uri is not None
@@ -1273,6 +1550,8 @@ class PreviewWindow(Gtk.Window):
         values = {"page": self.pdf_page_index + 1, "zoom": round(self.zoom, 3)}
         if self.workbook is not None:
             values["sheet"] = self.workbook.active
+        if self.sheet is not None:
+            values["offset"] = [round(value, 2) for value in self.sheet.offset]  # sheet points
         self.save_sidecar(self.pdf_sidecar_path, self.pdf_content_hash, values)
 
     def load_media_position(self, source_path):
@@ -1424,8 +1703,8 @@ class PreviewWindow(Gtk.Window):
         self.pdf_selecting = False
         self.pdf_select_origin = None
         self.pdf_select_current = None
-        if self.pdf_drawing_area is not None:
-            self.pdf_drawing_area.queue_draw()
+        if self.image_drawing_area is not None:
+            self.image_drawing_area.queue_draw()
 
     def copy_selection_to_clipboard(self):
         if not self.pdf_selection_text:
@@ -1489,6 +1768,8 @@ class PreviewWindow(Gtk.Window):
             pass  # the owner is gone already
 
     def finish_pdf_selection(self, widget, event):
+        if self.sheet is not None:
+            return self.finish_sheet_selection(widget, event)
         origin = self.pdf_select_origin or (event.x, event.y)
         current = self.pdf_select_current or (event.x, event.y)
         if abs(current[0] - origin[0]) < 2 and abs(current[1] - origin[1]) < 2:
@@ -1564,6 +1845,8 @@ class PreviewWindow(Gtk.Window):
         return lines
 
     def pdf_selection_from_canvas(self, widget, x0, y0, x1, y1):
+        if self.sheet is not None:
+            return self.sheet_words(widget, x0, y0, x1, y1)
         left = min(x0, x1)
         top = min(y0, y1)
         right = max(x0, x1)
@@ -1865,6 +2148,8 @@ class PreviewWindow(Gtk.Window):
         return True
 
     def change_pdf_page(self, direction):
+        if self.sheet is not None:
+            return self.scroll_sheet_page(direction)
         if self.pdf_path is None:
             return
         page_index = max(0, min(self.pdf_page_count - 1, self.pdf_page_index + direction))
@@ -2081,22 +2366,44 @@ class PreviewWindow(Gtk.Window):
         try:
             source, names = open_workbook(path, directory.name)
             workbook = Workbook(path, source, names, directory)
-            workbook.active = self.sidecar_sheet(self.load_sidecar(path)[2], len(names))
-            if workbook.has_tabs:
-                workbook.pdfs[workbook.active] = convert_sheet(
-                    source, workbook.active, directory.name
-                )
-            else:
-                workbook.pdfs[0] = convert_to_pdf(path, directory.name)
+            workbook.sidecar_path, workbook.content_hash, workbook.data = self.load_sidecar(path)
+            workbook.active = self.sidecar_sheet(workbook.data, len(names))
+            # The panes are read from the user's file; the XLSX copy of it is what LibreOffice measures.
+            workbook.measure(path, source, directory.name)
+            workbook.pdfs[workbook.active] = self.sheet_document(source, workbook.active, directory.name)
+            if workbook.pdfs[workbook.active].info is not None:
+                workbook.pages[workbook.active] = self.sidecar_offset(workbook.data)
         except Exception as error:
             GLib.idle_add(self.finish_conversion_error, directory, generation, str(error))
         else:
             GLib.idle_add(self.finish_workbook, workbook, generation)
 
     @staticmethod
+    def sheet_document(source, index, directory):
+        """The PDF of a sheet and what it holds: one page when the sheet is small enough,
+        print pages otherwise."""
+        info = sheet_info(source, index)
+        if info is None or not info.fits:
+            return SheetDocument(convert_sheet_pages(source, index, directory))
+        return SheetDocument(convert_sheet(source, index, directory), info)
+
+    @staticmethod
     def sidecar_sheet(data, sheet_count):
         sheet = data.get("sheet", 0)
         return sheet if type(sheet) is int and 0 <= sheet < sheet_count else 0
+
+    @staticmethod
+    def sidecar_offset(data):
+        """Where the sheet was scrolled to, in points; None when that was not saved or is unusable."""
+        offset = data.get("offset")
+        if (
+            isinstance(offset, list) and len(offset) == 2
+            and all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in offset)
+        ):
+            return float(offset[0]), float(offset[1])
+        if "offset" in data:
+            print("Не удалось загрузить позицию листа: некорректное значение", file=sys.stderr)
+        return None
 
     def finish_workbook(self, workbook, generation):
         if self.preview_is_stale(generation):
@@ -2107,19 +2414,178 @@ class PreviewWindow(Gtk.Window):
         return False
 
     def display_sheet(self, index):
-        """Show a converted sheet of the workbook, at the page the viewer left it."""
+        """Show a converted sheet of the workbook, where the viewer left it."""
         workbook = self.workbook
-        if self.pdf_path is not None:
-            workbook.pages[workbook.active] = self.pdf_page_index
+        if self.pdf_path is not None or self.sheet is not None:
+            shown = list(self.sheet.offset) if self.sheet is not None else self.pdf_page_index
+            workbook.pages[workbook.active] = shown
             workbook.switched = True
         workbook.active = index
         workbook.pending = None
         # The load of the sheet shown before may still be running: it belongs to the old sheet now.
         self.preview_generation += 1
+        document = workbook.pdfs[index]
+        if document.info is not None:
+            try:
+                threading.Thread(
+                    target=self.load_sheet_table_worker,
+                    args=(workbook, index, workbook.pages.get(index), self.preview_generation),
+                    daemon=True,
+                ).start()
+            except Exception as error:
+                self.show_status(f"Nemo Preview — ошибка: {error}")
+            return
         pages = tempfile.TemporaryDirectory(prefix="pages-", dir=workbook.directory.name)
-        self.show_pdf_path(
-            workbook.pdfs[index], pages, workbook.path, page=workbook.pages.get(index), message=None
+        self.show_pdf_path(document.pdf, pages, workbook.path, page=workbook.pages.get(index), message=None)
+
+    def load_sheet_table_worker(self, workbook, index, offset, generation):
+        """Open the single page of a sheet, and wait for its frozen rows and columns to be measured."""
+        loaded, error = None, None
+        try:
+            renderer = SheetRenderer(workbook.pdfs[index].pdf)
+            if renderer.page_count != 1:
+                renderer.close()
+                loaded = False  # LibreOffice older than 7.4 makes no single page: print pages then
+            else:
+                loaded = (renderer, workbook.frozen_size(workbook.names[index]))
+        except Exception as exc:
+            error = str(exc)
+        GLib.idle_add(self.finish_sheet_table, workbook, index, offset, generation, loaded, error)
+
+    def finish_sheet_table(self, workbook, index, offset, generation, loaded, error):
+        if self.workbook is not workbook or self.preview_is_stale(generation):
+            if loaded not in (None, False):
+                loaded[0].close()
+            return False
+        if loaded is False:
+            pages = tempfile.TemporaryDirectory(prefix="pages-", dir=workbook.directory.name)
+            self.show_pdf_path(workbook.pdfs[index].pdf, pages, workbook.path, message=None)
+        elif loaded is None:
+            print(f"Не удалось открыть лист «{workbook.names[index]}»: {error}", file=sys.stderr)
+            self.show_status(f"Nemo Preview — не удалось открыть лист «{workbook.names[index]}»")
+        else:
+            self.show_sheet_table(workbook, index, *loaded, offset)
+        return False
+
+    def show_sheet_table(self, workbook, index, renderer, frozen, offset):
+        """Show a sheet as one continuous table: the zoom scales the sheet, and its frozen rows
+        and columns stay in view."""
+        info = workbook.pdfs[index].info
+        if workbook.switched:
+            zoom = self.zoom  # the zoom the viewer is at stays while the sheets are changed
+        else:
+            zoom = self.sidecar_zoom(workbook.data) if "zoom" in workbook.data else info.zoom
+        image = self.create_image_canvas()
+        self.replace_content(image)
+        self.sheet = SheetView(renderer, *frozen)
+        self.sheet.zoom = self.zoom = zoom
+        if offset is not None:
+            self.sheet.offset = list(offset)
+        self.image_drawing_area = image
+        self.pdf_sidecar_path, self.pdf_content_hash = workbook.sidecar_path, workbook.content_hash
+        self.pdf_page_index = 0
+        self.update_title()
+        width, height = self.sheet.natural_size()
+        screen_width, screen_height = self.monitor_size()
+        tabs = 48 if workbook.has_tabs else 0
+        self.present_preview(
+            max(480, min(width + 12, int(screen_width * 0.8))),
+            max(320, min(height + 12 + tabs, int(screen_height * 0.8))),
         )
+        if workbook.has_tabs:
+            self.show_sheet_tabs()
+        if workbook.switched:
+            try:
+                self.save_pdf_position()
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка сохранения листа: {error}")
+
+    def close_sheet(self):
+        if self.sheet is not None:
+            self.sheet.renderer.close()
+            self.sheet = None
+
+    def sheet_viewport(self):
+        """The sheet canvas as (width, height, scale factor), the size in device pixels."""
+        allocation = self.image_drawing_area.get_allocation()
+        factor = self.image_drawing_area.get_scale_factor()
+        return allocation.width * factor, allocation.height * factor, factor
+
+    def draw_sheet(self, widget, cairo_context):
+        allocation = widget.get_allocation()
+        factor = widget.get_scale_factor()
+        self.sheet.draw(
+            cairo_context, allocation.width * factor, allocation.height * factor, factor,
+            self.pdf_selection or (),
+        )
+        return False
+
+    def scroll_sheet(self, widget, dx, dy):
+        """Scroll the sheet by dx, dy device pixels."""
+        if self.sheet.scroll(dx, dy, *self.sheet_viewport()):
+            widget.queue_draw()
+            self.schedule_sheet_position()
+
+    def schedule_sheet_position(self):
+        if self.sheet_position_timeout_id:
+            GLib.Source.remove(self.sheet_position_timeout_id)
+        self.sheet_position_timeout_id = GLib.timeout_add(400, self.finish_sheet_position)
+
+    def finish_sheet_position(self):
+        self.sheet_position_timeout_id = 0
+        if self.sheet is not None and self.workbook is not None:
+            try:
+                self.save_pdf_position()
+            except OSError as error:
+                self.show_status(f"Nemo Preview — ошибка сохранения позиции листа: {error}")
+        return False
+
+    def save_sheet_position(self):
+        """Save the scrolled position now, while one is still waiting to be saved."""
+        if self.sheet_position_timeout_id:
+            self.finish_sheet_position()
+
+    def scroll_sheet_page(self, direction):
+        """Scroll the sheet by a viewport; the frozen rows stay where they are."""
+        _, height, factor = self.sheet_viewport()
+        self.scroll_sheet(self.image_drawing_area, 0, direction * (height - self.sheet.frozen_px[1] - 40 * factor))
+
+    def change_sheet_zoom(self, zoom):
+        """Scale the sheet, keeping the point under the centre of the view where it is."""
+        self.sheet.zoom_to(zoom, *self.sheet_viewport())
+        self.zoom = zoom
+        self.zoom_user_interacted = True
+        self.apply_zoom()
+        try:
+            self.save_pdf_position()
+        except OSError as error:
+            self.show_status(f"Nemo Preview — ошибка сохранения масштаба: {error}")
+        else:
+            self.show_status(f"Nemo Preview — масштаб: {round(self.zoom * 100)}%")
+        return True
+
+    def sheet_words(self, widget, x0, y0, x1, y1):
+        """The words of the sheet inside the rectangle drawn on the canvas."""
+        width, height, factor = self.sheet_viewport()
+        self.sheet.configure(width, height, factor)
+        rects = self.sheet.sheet_rects(
+            min(x0, x1) * factor, min(y0, y1) * factor, max(x0, x1) * factor, max(y0, y1) * factor
+        )
+        return self.sheet.words_inside(rects)
+
+    def finish_sheet_selection(self, widget, event):
+        origin = self.pdf_select_origin or (event.x, event.y)
+        current = self.pdf_select_current or (event.x, event.y)
+        words = self.sheet_words(widget, *origin, *current)
+        text = SheetView.text_of(words)
+        if not text:
+            self.clear_pdf_selection()
+            return
+        self.pdf_selection = words
+        self.pdf_selection_text = text
+        self.copy_selection_to_clipboard()
+        self.show_status(f"Nemo Preview — скопировано {len(text)} символов")
+        widget.queue_draw()
 
     def select_sheet(self, index):
         """Show another sheet of the workbook, converting it first when it was not viewed yet."""
@@ -2148,12 +2614,12 @@ class PreviewWindow(Gtk.Window):
 
     def convert_sheet_worker(self, workbook, index, request):
         try:
-            pdf_path, error = convert_sheet(workbook.source, index, workbook.directory.name), None
+            document, error = self.sheet_document(workbook.source, index, workbook.directory.name), None
         except Exception as exc:
-            pdf_path, error = None, str(exc)
-        GLib.idle_add(self.finish_sheet, workbook, index, request, pdf_path, error)
+            document, error = None, str(exc)
+        GLib.idle_add(self.finish_sheet, workbook, index, request, document, error)
 
-    def finish_sheet(self, workbook, index, request, pdf_path, error):
+    def finish_sheet(self, workbook, index, request, document, error):
         if self.workbook is not workbook or workbook.request != request:
             return False
         if error is not None:
@@ -2162,7 +2628,7 @@ class PreviewWindow(Gtk.Window):
             workbook.pending = None
             self.show_status(f"Nemo Preview — не удалось открыть лист «{workbook.names[index]}»")
         else:
-            workbook.pdfs[index] = pdf_path
+            workbook.pdfs[index] = document
             self.display_sheet(index)
         return False
 
@@ -2724,6 +3190,7 @@ class PreviewWindow(Gtk.Window):
     def close_preview(self):
         self.preview_generation += 1
         cancel_conversions()
+        self.save_sheet_position()
         if self.focus_source_id:
             GLib.Source.remove(self.focus_source_id)
             self.focus_source_id = 0
@@ -2732,6 +3199,7 @@ class PreviewWindow(Gtk.Window):
             self.geometry_restore_source_id = 0
         self.stop_playback()
         self.clear_pdf()
+        self.close_sheet()
         self.close_workbook()
         self.clear_font()
         self.image_pixbuf = None
@@ -2806,7 +3274,7 @@ class PreviewWindow(Gtk.Window):
             return True
         if (
             shift_pressed
-            and self.pdf_path is not None
+            and (self.pdf_path is not None or self.sheet is not None)
             and event.keyval in (Gdk.KEY_Up, Gdk.KEY_Down)
         ):
             self.change_pdf_page(-1 if event.keyval == Gdk.KEY_Up else 1)
