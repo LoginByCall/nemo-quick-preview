@@ -464,6 +464,21 @@ def read_table(path: str) -> TableData:
     return TableData(rows, truncated)
 
 
+def _clipboard_cell(cell: str) -> str:
+    if any(part in cell for part in "\t\r\n\""):
+        return '"' + cell.replace('"', '""') + '"'
+    return cell
+
+
+def table_clipboard_text(rows: list[list[str]]) -> str:
+    """Rows as tab-separated lines for the clipboard.
+
+    A cell holding a tab, a quote or a line break is quoted the CSV way, so that a spreadsheet
+    pastes the lines back into cells.
+    """
+    return "\n".join("\t".join(map(_clipboard_cell, row)) for row in rows)
+
+
 def is_number(value: str) -> bool:
     try:
         float(value)

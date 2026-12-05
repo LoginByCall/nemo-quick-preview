@@ -52,6 +52,7 @@ from nemo_quick_preview_formats import (
     render_model_preview,
     render_raw_preview,
     spreadsheet_page_limit,
+    table_clipboard_text,
 )
 
 Gdk.set_allowed_backends("x11,wayland")
@@ -138,6 +139,8 @@ class PreviewWindow(Gtk.Window):
         self.pdf_temp_dir = None
         self.workbook = None
         self.sheet_tabs = []
+        self.table_tree = None
+        self.table_anchor = None
         self.font_temp_dir = None
         self.pdf_drawing_area = None
         self.pdf_reflowable = False
@@ -480,6 +483,8 @@ class PreviewWindow(Gtk.Window):
         self.image_pixbuf = None
         self.image_drawing_area = None
         self.font_targets = []
+        self.table_tree = None
+        self.table_anchor = None
         self.image_pan_x = 0.0
         self.image_pan_y = 0.0
         self.drag_origin = None
@@ -988,7 +993,7 @@ class PreviewWindow(Gtk.Window):
         self.fill_in_slices(
             self.preview_generation, model, data.rows,
             partial(self.table_row, data.rows, width),
-            partial(self.show_table_tree, width=width, longest=longest, truncated=data.truncated),
+            partial(self.show_table_tree, width=width, longest=longest, truncated=data.truncated, rows=data.rows),
         )
 
     def table_row(self, rows, width, index):
@@ -1016,11 +1021,15 @@ class PreviewWindow(Gtk.Window):
             for column in range(width)
         ]
 
-    def show_table_tree(self, model, width, longest, truncated):
+    def show_table_tree(self, model, width, longest, truncated, rows):
         tree = Gtk.TreeView(model=model)
         tree.set_can_focus(False)
         tree.set_rules_hint(True)
         tree.set_grid_lines(Gtk.TreeViewGridLines.VERTICAL)
+        # Rows are picked with the mouse only: Ctrl+click, Shift+click or a rubber band.
+        tree.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        tree.set_rubber_banding(True)
+        tree.connect("button-press-event", self.on_table_button_press)
         numbers = Gtk.CellRendererText(xalign=1.0)
         tree.append_column(Gtk.TreeViewColumn("#", numbers, text=0))
         font_targets = [(numbers, Pango.FontDescription("Sans"), 12)]
@@ -1033,11 +1042,39 @@ class PreviewWindow(Gtk.Window):
             widget.set_resizable(True)
             tree.append_column(widget)
         self.fit_table_columns(tree, longest)
-        rows = len(model)
-        note = f"Строк: {rows}"
+        shown = len(model)
+        note = f"Строк: {shown}"
         if truncated:
-            note = f"Показаны строки 1–{rows} (первый 1 МиБ); остаток файла не загружен"
+            note = f"Показаны строки 1–{shown} (первый 1 МиБ); остаток файла не загружен"
         self.show_tree(tree, font_targets, note, (900, 700))
+        self.table_tree, self.table_rows = tree, rows
+
+    def on_table_button_press(self, tree, event):
+        """Ctrl+click toggles a row, Shift+click takes the range from the row clicked last.
+
+        GTK does this itself only for a tree view that has the keyboard focus, and this one
+        never takes it: the keys belong to the preview window.
+        """
+        if event.button != 1:
+            return False
+        hit = tree.get_path_at_pos(int(event.x), int(event.y))
+        if hit is None:
+            return False
+        path = hit[0]
+        selection = tree.get_selection()
+        if event.state & Gdk.ModifierType.CONTROL_MASK:
+            if selection.path_is_selected(path):
+                selection.unselect_path(path)
+            else:
+                selection.select_path(path)
+        elif event.state & Gdk.ModifierType.SHIFT_MASK and self.table_anchor is not None:
+            selection.unselect_all()
+            for row in range(min(self.table_anchor, path[0]), max(self.table_anchor, path[0]) + 1):
+                selection.select_path(row)
+        else:
+            self.table_anchor = path[0]
+            return False
+        return True
 
     def fit_table_columns(self, tree, longest):
         """Size columns to their widest cell: GTK alone keeps them as narrow as their titles."""
@@ -1393,10 +1430,21 @@ class PreviewWindow(Gtk.Window):
     def copy_selection_to_clipboard(self):
         if not self.pdf_selection_text:
             return
+        self.copy_to_clipboard(self.pdf_selection_text)
+
+    def copy_table_rows(self):
+        """Put the rows selected in the table on the clipboard; how many rows that were."""
+        _, paths = self.table_tree.get_selection().get_selected_rows()
+        rows = [self.table_rows[path.get_indices()[0]] for path in paths]
+        if rows:
+            self.copy_to_clipboard(table_clipboard_text(rows))
+        return len(rows)
+
+    def copy_to_clipboard(self, text):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(self.pdf_selection_text, -1)
+        clipboard.set_text(text, -1)
         clipboard.store()
-        self.spawn_x11_clipboard_owner(self.pdf_selection_text)
+        self.spawn_x11_clipboard_owner(text)
 
     def spawn_x11_clipboard_owner(self, text):
         """Запустить X11-владелец буфера (XWayland) под Wayland-сессией.
@@ -1417,14 +1465,28 @@ class PreviewWindow(Gtk.Window):
             self.x11_clip_owner.terminate()
             self.x11_clip_owner = None
         try:
+            # The text goes through stdin: the rows of a large table do not fit in an argument.
             self.x11_clip_owner = subprocess.Popen(
-                [sys.executable, str(helper), "--text", text],
+                [sys.executable, "-X", "utf8", str(helper)],
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
         except OSError:
             self.x11_clip_owner = None
+            return
+        threading.Thread(
+            target=self.feed_clipboard_owner, args=(self.x11_clip_owner, text), daemon=True
+        ).start()
+
+    @staticmethod
+    def feed_clipboard_owner(owner, text):
+        try:
+            with owner.stdin:
+                owner.stdin.write(text.encode("utf-8"))
+        except OSError:
+            pass  # the owner is gone already
 
     def finish_pdf_selection(self, widget, event):
         origin = self.pdf_select_origin or (event.x, event.y)
@@ -2675,6 +2737,7 @@ class PreviewWindow(Gtk.Window):
         self.image_pixbuf = None
         self.image_drawing_area = None
         self.font_targets = []
+        self.table_tree = None
         self.reset_zoom()
         self.current_uri = None
         if self.title_timeout_id:
@@ -2704,8 +2767,6 @@ class PreviewWindow(Gtk.Window):
         if (
             control_pressed
             and not shift_pressed
-            and self.pdf_selection is not None
-            and self.pdf_selection_text
             and event.keyval in (
                 Gdk.KEY_c,
                 Gdk.KEY_C,
@@ -2713,11 +2774,17 @@ class PreviewWindow(Gtk.Window):
                 Gdk.KEY_Cyrillic_KA,
             )
         ):
-            self.copy_selection_to_clipboard()
-            self.show_status(
-                f"Nemo Preview — в буфере {len(self.pdf_selection_text)} символов"
-            )
-            return True
+            if self.pdf_selection is not None and self.pdf_selection_text:
+                self.copy_selection_to_clipboard()
+                self.show_status(
+                    f"Nemo Preview — в буфере {len(self.pdf_selection_text)} символов"
+                )
+                return True
+            if self.table_tree is not None:
+                rows = self.copy_table_rows()
+                if rows:
+                    self.show_status(f"Nemo Preview — скопировано строк: {rows}")
+                return True
         if control_pressed and event.keyval in (
             Gdk.KEY_minus,
             Gdk.KEY_KP_Subtract,

@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 import zipfile
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import nemo_quick_preview as nqp
 import nemo_quick_preview_formats as formats
 from nemo_quick_preview import PreviewWindow
+from gi.repository import Gdk
 
 
 class ReadTextTest(unittest.TestCase):
@@ -539,6 +541,150 @@ class TableReadTest(unittest.TestCase):
         rows = [["short", "x"], ["a much longer cell", "longer"], ["tiny"]]
         self.assertEqual(nqp.PreviewWindow.longest_cells(rows, 2), ["a much longer cell", "longer"])
         self.assertEqual(nqp.PreviewWindow.longest_cells([], 0), [])
+
+
+class TableCopyTest(unittest.TestCase):
+    """Ctrl+C on a table, with just the members of PreviewWindow the key handler reads."""
+
+    def window(self, rows, selected):
+        paths = [SimpleNamespace(get_indices=lambda index=index: [index]) for index in selected]
+        selection = SimpleNamespace(get_selected_rows=lambda: (None, paths))
+        window = SimpleNamespace(
+            control_key_pressed=False,
+            pdf_selection=None,
+            pdf_selection_text="",
+            workbook=None,
+            table_tree=SimpleNamespace(get_selection=lambda: selection),
+            table_rows=rows,
+            copied=[],
+            show_status=mock.Mock(),
+        )
+        window.copy_to_clipboard = window.copied.append
+        window.copy_table_rows = partial(PreviewWindow.copy_table_rows, window)
+        window.key = partial(PreviewWindow.on_key_press, window)
+        return window
+
+    @staticmethod
+    def copy_key():
+        return SimpleNamespace(
+            hardware_keycode=0, keyval=Gdk.KEY_Cyrillic_ka, state=Gdk.ModifierType.CONTROL_MASK
+        )
+
+    def test_clipboard_text_separates_cells_with_tabs_and_quotes_what_would_break_a_row(self):
+        text = formats.table_clipboard_text([
+            ["1", "платье, красное", "3.5"],
+            ["a\tb", 'он сказал "привет"', "две\nстроки"],
+            ["", "x\r\ny", ""],
+        ])
+        self.assertEqual(
+            text,
+            '1\tплатье, красное\t3.5\n"a\tb"\t"он сказал ""привет"""\t"две\nстроки"\n\t"x\r\ny"\t',
+        )
+
+    def test_selected_rows_are_copied_as_they_are_in_the_file(self):
+        window = self.window([["a", "b"], ["short"], ["c", "d\te"]], selected=[2, 0])
+        self.assertTrue(window.key(window, self.copy_key()))
+        self.assertEqual(window.copied, ['c\t"d\te"\na\tb'])  # in the order of the table, not of the clicks
+        window.show_status.assert_called_once_with("Nemo Preview — скопировано строк: 2")
+
+    def test_nothing_is_copied_without_a_selected_row(self):
+        window = self.window([["a"]], selected=[])
+        self.assertTrue(window.key(window, self.copy_key()))
+        self.assertEqual(window.copied, [])
+        window.show_status.assert_not_called()
+
+    def test_pdf_text_keeps_the_same_copy_key(self):
+        window = self.window([["a"]], selected=[0])
+        window.pdf_selection, window.pdf_selection_text = object(), "pdf text"
+        window.copy_selection_to_clipboard = mock.Mock()
+        self.assertTrue(window.key(window, self.copy_key()))
+        window.copy_selection_to_clipboard.assert_called_once_with()
+        self.assertEqual(window.copied, [])
+        window.show_status.assert_called_once_with("Nemo Preview — в буфере 8 символов")
+
+    def test_clipboard_owner_gets_the_text_through_stdin(self):
+        # Many rows do not fit in a program argument, and the owner may be gone already.
+        written = bytearray()
+        PreviewWindow.feed_clipboard_owner(
+            SimpleNamespace(stdin=mock.MagicMock(**{"write.side_effect": written.extend})),
+            "строка\n" * 100000,
+        )
+        self.assertEqual(bytes(written), ("строка\n" * 100000).encode("utf-8"))
+        PreviewWindow.feed_clipboard_owner(
+            SimpleNamespace(stdin=mock.MagicMock(**{"write.side_effect": BrokenPipeError})), "текст"
+        )
+
+    def test_clipboard_owner_is_started_without_the_text_in_its_arguments(self):
+        class InlineThread:
+            def __init__(self, target, args, daemon):
+                target(*args)
+
+            def start(self):
+                pass
+
+        written = bytearray()
+        process = mock.Mock(stdin=mock.MagicMock(**{"write.side_effect": written.extend}))
+        previous = mock.Mock()
+        window = SimpleNamespace(x11_clip_owner=previous, feed_clipboard_owner=PreviewWindow.feed_clipboard_owner)
+        display = SimpleNamespace(get_name=lambda: "wayland-0")
+        text = "строка\n" * 100000
+        with mock.patch.object(nqp.Gdk.Display, "get_default", return_value=display), \
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
+                mock.patch.object(nqp.subprocess, "Popen", return_value=process) as popen, \
+                mock.patch.object(nqp.threading, "Thread", InlineThread):
+            PreviewWindow.spawn_x11_clipboard_owner(window, text)
+        previous.terminate.assert_called_once_with()
+        self.assertIs(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+        command = popen.call_args.args[0]
+        self.assertEqual((command[1], Path(command[-1]).name), ("-X", "nemo_quick_preview_clip.py"))
+        self.assertNotIn(text, command)
+        self.assertEqual(bytes(written), text.encode("utf-8"))
+        process.stdin.__exit__.assert_called_once_with(None, None, None)
+        self.assertIs(window.x11_clip_owner, process)
+
+
+    def clicks(self):
+        """A six-row tree where a click at x lands on row x, with the selection behind it."""
+        table = SimpleNamespace(selected=set())
+        table.path_is_selected = lambda path: path[0] in table.selected
+        table.unselect_path = lambda path: table.selected.discard(path[0])
+        table.select_path = lambda row: table.selected.add(row if isinstance(row, int) else row[0])
+        table.unselect_all = table.selected.clear
+        tree = SimpleNamespace(
+            get_path_at_pos=lambda x, y: None if x >= 6 else ([x], None, 0, 0),
+            get_selection=lambda: table,
+        )
+        window = SimpleNamespace(table_anchor=None, tree=tree)
+        window.press = partial(PreviewWindow.on_table_button_press, window)
+        return window, table
+
+    @staticmethod
+    def click(row, *modifiers):
+        state = Gdk.ModifierType.BUTTON1_MASK
+        for modifier in modifiers:
+            state |= modifier
+        return SimpleNamespace(button=1, x=row, y=0.0, state=state)
+
+    def test_ctrl_click_toggles_a_row_and_shift_click_takes_a_range(self):
+        window, table = self.clicks()
+        self.assertFalse(window.press(window.tree, self.click(2)))  # GTK selects the row itself
+        self.assertTrue(window.press(window.tree, self.click(4, Gdk.ModifierType.CONTROL_MASK)))
+        self.assertEqual((table.selected, window.table_anchor), ({4}, 2))
+        self.assertTrue(window.press(window.tree, self.click(1, Gdk.ModifierType.CONTROL_MASK)))
+        self.assertTrue(window.press(window.tree, self.click(0, Gdk.ModifierType.SHIFT_MASK)))
+        self.assertEqual(table.selected, {0, 1, 2})  # from the row clicked last to the one clicked now
+        self.assertTrue(window.press(window.tree, self.click(4, Gdk.ModifierType.CONTROL_MASK)))
+        self.assertEqual(table.selected, {0, 1, 2, 4})
+
+    def test_modified_click_needs_a_row_and_another_button_is_left_alone(self):
+        window, table = self.clicks()
+        self.assertFalse(window.press(window.tree, self.click(9)))  # below the rows
+        self.assertFalse(window.press(window.tree, self.click(3, Gdk.ModifierType.SHIFT_MASK)))
+        self.assertEqual((table.selected, window.table_anchor), (set(), 3))
+        event = self.click(3, Gdk.ModifierType.CONTROL_MASK)
+        event.button = 3
+        self.assertFalse(window.press(window.tree, event))
+        self.assertEqual(table.selected, set())
 
 
 class FakeFiller:

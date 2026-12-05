@@ -19,6 +19,7 @@
 | 列表视图：折叠 / 展开文件夹 | `←` / `→` |
 | PDF 及可转换文档：上一页 / 下一页 | `PageUp` / `PageDown` 或 `Shift+↑` / `Shift+↓` |
 | 含多个工作表的电子表格：上一个 / 下一个工作表（等同于点击窗口底部的标签） | `Shift+←` / `Shift+→` |
+| CSV/TSV 表格：复制选中行到剪贴板 | `Ctrl+C` |
 | 图像：缩小 / 放大；文本：减小 / 增大字号 | `Ctrl+-` / `Ctrl+=` |
 | 文档：连续纵向滚动 / 分页模式 | `Ctrl+Shift+S` |
 | 删除当前文件已保存的设置并恢复默认值 | `Ctrl+Shift+D` |
@@ -44,7 +45,7 @@
 - HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示；超过 1 MiB 的文件直接以文本显示。
 - TTF、OTF、WOFF 和 WOFF2 字体：名称、字体样式、文本样例和字符。
 - 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。
-- CSV 和 TSV：类似 Excel 的表格——列标题 A、B、C…、行号、数字右对齐；与文本一样最多加载 1 MiB，窗口底部的提示会说明截断。
+- CSV 和 TSV：类似 Excel 的表格——列标题 A、B、C…、行号、数字右对齐；与文本一样最多加载 1 MiB，窗口底部的提示会说明截断。行用鼠标选取：单击、Ctrl+单击、Shift+单击或拖动；`Ctrl+C` 将选中的行复制为制表符分隔的文本，粘贴到 Excel 或 LibreOffice Calc 时会分到各个单元格。
 - DOC/DOCX、XLS/XLSX/XLSM、PPT/PPTX/PPSX、ODF 及其模板、RTF、VSD/VSDX：由 LibreOffice 将文档转换为临时 PDF。电子表格（XLS/XLSX/XLSM/ODS）只显示前 200 页：工作表每约 45 行打印为一页，否则大型工作簿会渲染出数 GB 的 PDF。含多个工作表的工作簿按工作表逐个显示：窗口底部是可见工作表名称的标签，点击标签或按 `Shift+←` / `Shift+→` 切换工作表，每个工作表各显示前 200 页。
 - PDF、EPUB、FB2、无 DRM 的 MOBI、XPS 和 CBZ：直接通过 MuPDF 渲染；DjVu 通过 DjVuLibre 和 MuPDF 逐页渲染。
 - 音频：通过 GStreamer 显示封面、标题、艺术家、专辑、时长，并提供暂停和快进/快退。
@@ -126,7 +127,7 @@ Nemo-preview/
 - 办公文档、ODF、RTF 和 VSD 由 LibreOffice 在隔离的临时目录中转换为 PDF，随后使用同一个 MuPDF 渲染器。转换在后台线程中执行；用户一旦选择其他文件或关闭预览，正在进行的转换就会停止。
 - 含多个工作表的工作簿按工作表逐个显示。可见工作表的名称直接从文件读取（XLSX 读 `xl/workbook.xml`，ODS 读 `content.xml`；XLS 和 XLSB 先由 LibreOffice 另存为 XLSX）。切换到某个工作表时才单独转换它：在工作簿副本中其余工作表被隐藏，LibreOffice 不会把它们导出到 PDF。已经打开过的工作表不会重复转换；工作表编号与页码、缩放一起保存在 sidecar 中。
 - GtkSourceView 根据文件名和 MIME 类型选择语言。文本后端最多读取 1 MiB 外加一个字节，用于判断内容是否被截断。超过 32 KiB 字符的行会被截断，行超过 2000 字符时关闭语法高亮。
-- CSV 和 TSV 由 `csv` 模块解析：分隔符（逗号、分号、制表符或 `|`）按第一行选择，编码为 UTF-8，失败时回退到 cp1251（Excel 的保存编码）。与归档一样，表格在显示前分批填充，列宽按最长的单元格设置。
+- CSV 和 TSV 由 `csv` 模块解析：分隔符（逗号、分号、制表符或 `|`）按第一行选择，编码为 UTF-8，失败时回退到 cp1251（Excel 的保存编码）。与归档一样，表格在显示前分批填充，列宽按最长的单元格设置。 `Ctrl+C` 将选中的行以制表符分隔的文本放入剪贴板；含制表符、引号或换行的单元格按 CSV 规则加引号。
 - 音频使用 `GstPbutils.Discoverer` 获取标签和封面，使用 `playbin` 进行播放和快进/快退。音频和视频共用 Space 播放/暂停、Shift+方向键的加速快进/快退，以及保存秒数位置的 SHA-256 sidecar。
 - RAW 通过 rawpy 在后台线程中解码：先提取内嵌的 JPEG/位图，若不存在则进行完整解码。结果由通用的图像渲染器显示。
 - TTF/OTF 直接在 Fontconfig 中注册；WOFF/WOFF2 先由 FontTools 转换为临时 TTF。文本样例通过 Pango 绘制。
