@@ -2926,6 +2926,10 @@ class PreviewService:
 
 
 def main():
+    # X11 (XWayland under Wayland) is the only backend where a window can read and set its own
+    # place on the screen, so that is where the remembered position works. Wayland, used when
+    # there is no X server, only keeps the size.
+    os.environ.setdefault("GDK_BACKEND", "x11,wayland")
     Gst.init(None)
     service = PreviewService()
     loop = GLib.MainLoop()

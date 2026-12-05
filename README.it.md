@@ -134,7 +134,7 @@ Nemo-preview/
 - L'HTML viene renderizzato da WeasyPrint in un thread in background. JavaScript non viene eseguito e le risorse HTTP/HTTPS/FTP sono bloccate; in caso di errore, e per i file oltre 1 MiB, si riapre il preview testuale precedente. Gli AI compatibili PDF vengono aperti da MuPDF, gli AI PostScript vengono convertiti da Ghostscript. PSD/XCF e STL/OBJ vengono renderizzati in PNG temporanei tramite ImageMagick e Matplotlib Agg rispettivamente.
 - OneNote viene convertito in un PDF temporaneo da Aspose.Note FOSS e usa il renderer paginato comune con salvataggio della posizione. DWG viene convertito in un thread in background in DXF da LibreDWG e renderizzato da ezdxf tramite Matplotlib Agg con scala automatica del modelspace.
 - ZIP/TAR vengono letti tramite `zipfile`/`tarfile`, 7z/ISO/CAB tramite `7z l -slt`, RAR tramite 7z con fallback su `unrar lt`; il contenuto degli elementi non viene estratto. L'elenco viene letto in un thread in background e riempie la tabella a porzioni.
-- Il servizio utilizza il backend grafico della sessione (Wayland se la sessione è su Wayland). Su Wayland la posizione assoluta della finestra non viene salvata (solo le dimensioni). Perché l'incolla nelle applicazioni X11 funzioni in modo affidabile, il testo copiato viene posto anche negli appunti X11 (XWayland); è richiesto un XWayland funzionante.
+- Il servizio viene avviato con `GDK_BACKEND=x11` (XWayland sotto Wayland): è l'unico modo per far ricordare alla finestra il suo posto sullo schermo — Wayland non permette a un'applicazione di conoscere né di impostare la posizione della finestra, lì verrebbe memorizzata solo la dimensione. Richiede un XWayland funzionante; senza server X il servizio funziona sotto Wayland.
 
 ## Limitazioni
 

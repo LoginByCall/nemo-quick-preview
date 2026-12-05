@@ -134,7 +134,7 @@ Nemo-preview/
 - HTML is rendered by WeasyPrint in a background thread. JavaScript is not executed, and HTTP/HTTPS/FTP resources are blocked; on error, as well as for files over 1 MiB, the previous text preview is opened. PDF-compatible AI is opened by MuPDF, and PostScript AI is converted by Ghostscript. PSD/XCF and STL/OBJ are rendered to temporary PNG via ImageMagick and Matplotlib Agg respectively.
 - OneNote is converted by Aspose.Note FOSS to a temporary PDF and uses the shared page-by-page renderer with position saving. DWG is converted to DXF by LibreDWG in a background thread and rendered by ezdxf via Matplotlib Agg with automatic modelspace scaling.
 - ZIP/TAR are read via `zipfile`/`tarfile`, 7z/ISO/CAB via `7z l -slt`, and RAR via 7z with a fallback to `unrar lt`; item contents are not extracted. The listing is read in a background thread and fills the table in chunks.
-- The service is started with `GDK_BACKEND=x11`. This is necessary to preserve the absolute window position: Wayland does not provide an application with such an ability. A working XWayland is required.
+- The service is started with `GDK_BACKEND=x11` (XWayland under Wayland). This is necessary to preserve the absolute window position: Wayland does not provide an application with such an ability, and only the size would be kept there. A working XWayland is required; without an X server the service runs under Wayland.
 
 ## Limitations
 

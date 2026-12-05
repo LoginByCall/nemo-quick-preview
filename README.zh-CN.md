@@ -134,7 +134,7 @@ Nemo-preview/
 - HTML 由 WeasyPrint 在后台线程中渲染。不执行 JavaScript，HTTP/HTTPS/FTP 资源被阻止；出错时以及文件超过 1 MiB 时，打开原有的文本预览。PDF 兼容的 AI 由 MuPDF 打开，PostScript AI 由 Ghostscript 转换。PSD/XCF 和 STL/OBJ 分别通过 ImageMagick 和 Matplotlib Agg 渲染为临时 PNG。
 - OneNote 由 Aspose.Note FOSS 转换为临时 PDF，并使用支持位置保存的通用分页渲染器。DWG 在后台线程中由 LibreDWG 转换为 DXF，再由 ezdxf 通过 Matplotlib Agg 渲染，模型空间（modelspace）采用自动比例。
 - ZIP/TAR 通过 `zipfile`/`tarfile` 读取，7z/ISO/CAB 通过 `7z l -slt` 读取，RAR 通过 7z 读取并回退到 `unrar lt`；不会提取条目内容。列表在后台线程中读取并分批填充表格。
-- 服务使用会话的图形后端（会话在 Wayland 上则为 Wayland）。Wayland 下窗口的绝对位置不会被保存（仅保存尺寸）。为了让粘贴到 X11 应用可靠工作，复制的文本会同时写入 X11 剪贴板（XWayland）；需要 XWayland 处于运行状态。
+- 服务以 `GDK_BACKEND=x11` 启动（Wayland 会话下即 XWayland）：只有这样才能记住窗口在屏幕上的位置——Wayland 不允许应用读取或设置窗口位置，那里只会记住尺寸。需要可用的 XWayland；没有 X 服务器时服务使用 Wayland。
 
 ## 限制
 
