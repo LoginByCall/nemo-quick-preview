@@ -16,6 +16,12 @@ import time
 from functools import partial
 import cairo
 
+# X11 (XWayland under Wayland) is the only backend where a window can read and set its own
+# place on the screen, so that is where the remembered position works. Wayland, used when
+# there is no X server, only keeps the size. Gdk picks its backend as it is imported, so this
+# has to come first.
+os.environ.setdefault("GDK_BACKEND", "x11,wayland")
+
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -63,7 +69,6 @@ from nemo_quick_preview_formats import (
     table_clipboard_text,
 )
 
-Gdk.set_allowed_backends("x11,wayland")
 
 CONFIG_PATH = Path(GLib.get_user_config_dir()) / "nemo-quick-preview" / "geometry.json"
 BUS_NAME = "org.nemo.Preview"
@@ -3394,10 +3399,6 @@ class PreviewService:
 
 
 def main():
-    # X11 (XWayland under Wayland) is the only backend where a window can read and set its own
-    # place on the screen, so that is where the remembered position works. Wayland, used when
-    # there is no X server, only keeps the size.
-    os.environ.setdefault("GDK_BACKEND", "x11,wayland")
     Gst.init(None)
     service = PreviewService()
     loop = GLib.MainLoop()
