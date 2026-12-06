@@ -59,10 +59,15 @@ if ! command -v ddjvu >/dev/null 2>&1 && [ ! -x "$DJVU_DIR/usr/bin/ddjvu" ]; the
 fi
 
 SERVICE_TMP="$DBUS_DIR/org.nemo.Preview.service.tmp"
+# An empty element of LD_LIBRARY_PATH makes the loader search the current directory.
+SERVICE_LIBRARY_PATH="$DJVU_DIR/usr/lib/x86_64-linux-gnu"
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    SERVICE_LIBRARY_PATH="$SERVICE_LIBRARY_PATH:$LD_LIBRARY_PATH"
+fi
 cat > "$SERVICE_TMP" <<EOF
 [D-BUS Service]
 Name=org.nemo.Preview
-Exec=/usr/bin/env PATH=$LIBREDWG_DIR/bin:$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$DJVU_DIR/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-} $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
+Exec=/usr/bin/env PATH=$LIBREDWG_DIR/bin:$DJVU_DIR/usr/bin:/usr/local/bin:/usr/bin:/bin LD_LIBRARY_PATH=$SERVICE_LIBRARY_PATH $VENV_DIR/bin/python $LIB_DIR/nemo_quick_preview.py
 EOF
 mv "$SERVICE_TMP" "$DBUS_DIR/org.nemo.Preview.service"
 
