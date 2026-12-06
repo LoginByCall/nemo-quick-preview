@@ -297,6 +297,8 @@ _TEXT_EXTENSIONS = frozenset({
     ".cfg", ".conf", ".properties", ".env", ".gitignore", ".gitattributes",
     ".diff", ".patch", ".tex", ".bib", ".cmake", ".make", ".mk",
     ".dockerfile", ".v", ".vhdl", ".hs", ".erl", ".ex", ".exs", ".clj",
+    # An SSH public key, not the Publisher document the MIME database takes .pub for.
+    ".pub",
 })
 _7Z_EXTENSIONS = frozenset({".7z", ".iso", ".cab", ".rar"})
 _ARCHIVE_EXTENSIONS = _7Z_EXTENSIONS | frozenset({".zip", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"})
@@ -874,9 +876,9 @@ def format_kind(path: str, mime_type: str) -> str:
         return "video"
     if suffix in _AUDIO_EXTENSIONS:
         return "audio"
-    if suffix in _TEXT_EXTENSIONS or name in {
-        "makefile", "dockerfile", "containerfile", "rakefile", "gemfile",
-    }:
+    # The type of a file without an extension is only a guess, so show it as text; read_text()
+    # refuses a binary. A folder or a special file without one is not read.
+    if suffix in _TEXT_EXTENSIONS or (not suffix and not mime.startswith("inode/")):
         return "text"
     if suffix in _ARCHIVE_EXTENSIONS or _is_compressed_tar(name):
         return "archive"
@@ -1728,6 +1730,40 @@ def _list_rar(path: str) -> list[ArchiveEntry]:
             raise RuntimeError(f"{error_7z}\n{error_unrar}") from error_unrar
 
 
+# A signature at the start of the file, except the one of an ISO image, which sits at 32 KiB.
+_ARCHIVE_SIGNATURES = (
+    (b"PK\x03\x04", 0, "zip"),
+    (b"PK\x05\x06", 0, "zip"),
+    (b"PK\x07\x08", 0, "zip"),
+    (b"7z\xbc\xaf\x27\x1c", 0, "7z"),
+    (b"Rar!\x1a\x07", 0, "rar"),
+    (b"MSCF", 0, "7z"),
+    (b"CD001\x01", 0x8001, "7z"),
+    (b"ustar", 257, "tar"),
+    (b"\x1f\x8b", 0, "tar"),
+    (b"1AY&SY", 4, "tar"),
+    (b"\xfd7zXZ\x00", 0, "tar"),
+    (b"\x28\xb5\x2f\xfd", 0, "tar"),
+)
+
+
+def archive_format(path: str) -> str | None:
+    """The archive format by its signature: "zip", "rar", "tar" (a compressed one too) or "7z",
+    which is how 7z, ISO and CAB are read. None when the file is no archive or cannot be read."""
+    try:
+        with open(path, "rb") as stream:
+            head = stream.read(0x8007)
+    except OSError:
+        return None
+    for signature, offset, kind in _ARCHIVE_SIGNATURES:
+        if head[offset:offset + len(signature)] == signature:
+            return kind
+    return None
+
+
+_ARCHIVE_LISTERS = {"zip": _list_zip, "tar": _list_tar, "rar": _list_rar, "7z": _list_7z}
+
+
 def list_archive(path: str) -> list[ArchiveEntry]:
     """List archive metadata without extracting any members."""
     name = Path(path).name.lower()
@@ -1740,6 +1776,11 @@ def list_archive(path: str) -> list[ArchiveEntry]:
         return _list_zip(path)
     if suffix in _TAR_EXTENSIONS or _is_compressed_tar(name):
         return _list_tar(path)
+    # The name has no telling extension, or one that lies: GIO knew the archive by content,
+    # so the reader is chosen by content too.
+    kind = archive_format(path)
+    if kind is not None:
+        return _ARCHIVE_LISTERS[kind](path)
     raise RuntimeError(
         f"Неподдерживаемый формат архива «{path}». Поддерживаются ZIP, TAR, 7z, RAR, ISO и CAB."
     )

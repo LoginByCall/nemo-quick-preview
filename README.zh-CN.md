@@ -48,12 +48,12 @@
 - OneNote `.one`：通过 Aspose.Note FOSS 在本地转换为 PDF，无需 Microsoft Office，也不发起网络请求。
 - HTML 和 Markdown：通过 WeasyPrint 进行静态渲染，不执行 JavaScript，也不加载网络资源；出错时可回退为文本显示；超过 1 MiB 的文件直接以文本显示。
 - TTF、OTF、WOFF 和 WOFF2 字体：名称、字体样式、文本样例和字符。
-- 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。
+- 文本和源代码：最多加载 1 MiB，语法高亮由 GtkSourceView 实现。超出限制时，窗口底部会显示警告。超过 32 KiB 字符的行会被截断（窗口底部有提示），行超过 2000 字符时关闭语法高亮：GtkSourceView 处理这类行过于缓慢。无扩展名的文件和 `.pub` 公钥以文本方式打开。
 - CSV 和 TSV：类似 Excel 的表格——列标题 A、B、C…、行号、数字右对齐；与文本一样最多加载 1 MiB，窗口底部的提示会说明截断。行用鼠标选取：单击、Ctrl+单击、Shift+单击或拖动；`Ctrl+C` 将选中的行复制为制表符分隔的文本，粘贴到 Excel 或 LibreOffice Calc 时会分到各个单元格。
 - DOC/DOCX、XLS/XLSX/XLSM、PPT/PPTX/PPSX、ODF 及其模板、RTF、VSD/VSDX：由 LibreOffice 将文档转换为临时 PDF。电子表格（XLS/XLSX/XLSM/ODS）按工作表逐个显示，每个工作表是一张带冻结行列的连续表格，前提是该工作表的数据单元格不超过 100 000 个；更大的工作表显示前 200 个打印页：工作表每约 45 行打印为一页，否则大型工作簿会渲染出数 GB 的 PDF。含多个工作表的工作簿按工作表逐个显示：窗口底部是可见工作表名称的标签，点击标签或按 `Shift+←` / `Shift+→` 切换工作表。
 - PDF、EPUB、FB2、无 DRM 的 MOBI、XPS 和 CBZ：直接通过 MuPDF 渲染；DjVu 通过 DjVuLibre 和 MuPDF 逐页渲染。
 - 音频：通过 GStreamer 显示封面、标题、艺术家、专辑、时长，并提供暂停和快进/快退。
-- ZIP、TAR（含压缩变体）、7z、RAR、ISO 和 CAB：显示条目的名称、大小和日期，无需解压归档。列表在后台读取并分批填充，因此含数十万个条目的归档不会卡住窗口。
+- ZIP、TAR（含压缩变体）、7z、RAR、ISO 和 CAB：显示条目的名称、大小和日期，无需解压归档。列表在后台读取并分批填充，因此含数十万个条目的归档不会卡住窗口。无扩展名或扩展名无法说明格式的归档按内容识别。
 
 转换和 PDF 渲染在临时目录中进行，该目录在切换文件或关闭预览时删除。文档和归档需要是本地文件。
 

@@ -2,9 +2,11 @@ import contextlib
 import io
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -827,6 +829,14 @@ class TableReadTest(unittest.TestCase):
         self.assertEqual(formats.format_kind("data.tsv", ""), "table")
         self.assertEqual(formats.format_kind("notes.txt", "text/plain"), "text")
 
+    def test_extensionless_and_pub_files_are_text(self):
+        # GIO takes a public key for a Publisher document and an extensionless file for a binary.
+        self.assertEqual(formats.format_kind("id_ed25519.pub", "application/vnd.ms-publisher"), "text")
+        self.assertEqual(formats.format_kind("hosts", "application/octet-stream"), "text")
+        self.assertEqual(formats.format_kind(".bashrc", "application/x-zerosize"), "text")
+        self.assertEqual(formats.format_kind("backup", "application/zip"), "archive")
+        self.assertEqual(formats.format_kind("photos", "inode/directory"), "unsupported")
+
     def test_spreadsheet_column_names(self):
         letters = nqp.PreviewWindow.column_letter
         self.assertEqual([letters(index) for index in (0, 1, 25, 26, 27, 51, 52, 701, 702)],
@@ -841,6 +851,71 @@ class TableReadTest(unittest.TestCase):
         rows = [["short", "x"], ["a much longer cell", "longer"], ["tiny"]]
         self.assertEqual(nqp.PreviewWindow.longest_cells(rows, 2), ["a much longer cell", "longer"])
         self.assertEqual(nqp.PreviewWindow.longest_cells([], 0), [])
+
+
+class ArchiveTest(unittest.TestCase):
+    """An archive whose name does not tell the format is read by content."""
+
+    def directory(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Path(directory.name)
+
+    @staticmethod
+    def write_tar(path, mode):
+        with tarfile.open(path, mode) as archive:
+            info = tarfile.TarInfo("readme.txt")
+            info.size = 5
+            archive.addfile(info, io.BytesIO(b"hello"))
+
+    @staticmethod
+    def names(path):
+        return [entry.name for entry in formats.list_archive(path)]
+
+    def test_zip_and_tar_without_an_extension_are_listed(self):
+        backup = self.directory() / "backup"
+        with zipfile.ZipFile(backup, "w") as zipped:
+            zipped.writestr("readme.txt", "hello")
+        self.assertEqual(self.names(backup), ["readme.txt"])
+        for mode in ("w", "w:gz", "w:bz2", "w:xz", "w:zst"):
+            with self.subTest(mode):
+                backup = self.directory() / "backup"
+                self.write_tar(backup, mode)
+                self.assertEqual(self.names(backup), ["readme.txt"])
+
+    @unittest.skipUnless(shutil.which("7z"), "7z is not installed")
+    def test_7z_without_an_extension_is_listed(self):
+        root = self.directory()
+        (root / "readme.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["7z", "a", "backup.7z", "readme.txt"], cwd=root, capture_output=True, check=True)
+        (root / "backup.7z").rename(root / "backup")
+        self.assertEqual(self.names(root / "backup"), ["readme.txt"])
+
+    @unittest.skipUnless(shutil.which("xorrisofs"), "xorrisofs is not installed")
+    def test_iso_without_an_extension_is_listed(self):
+        root = self.directory()
+        (root / "readme.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(
+            ["xorrisofs", "-quiet", "-o", "backup", "-r", "-J", "readme.txt"],
+            cwd=root, capture_output=True, check=True,
+        )
+        self.assertEqual(self.names(root / "backup"), ["readme.txt"])
+
+    def test_rar_and_cab_are_known_by_signature(self):
+        for head, kind in ((b"Rar!\x1a\x07\x01\x00", "rar"), (b"MSCF", "7z")):
+            with self.subTest(kind):
+                backup = self.directory() / "backup"
+                backup.write_bytes(head)
+                self.assertEqual(formats.archive_format(str(backup)), kind)
+
+    def test_a_file_that_is_no_archive_stays_out_of_the_archive_reader(self):
+        for content in (b"plain text\n", b"", b"\x7fELF" + b"\x00" * 64):
+            with self.subTest(content):
+                backup = self.directory() / "backup"
+                backup.write_bytes(content)
+                self.assertIsNone(formats.archive_format(str(backup)))
+                with self.assertRaises(RuntimeError):
+                    formats.list_archive(str(backup))
 
 
 class TableCopyTest(unittest.TestCase):

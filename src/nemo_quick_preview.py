@@ -38,6 +38,7 @@ from nemo_quick_preview_formats import (
     MAX_TEXT_BYTES,
     MAX_TEXT_LINE_CHARS,
     open_document_renderer,
+    archive_format,
     cancel_conversions,
     SheetRenderer,
     ConversionStopped,
@@ -3103,6 +3104,10 @@ class PreviewWindow(Gtk.Window):
             info = file.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
             mime_type = Gio.content_type_get_mime_type(info.get_content_type()) or ""
             kind = format_kind(file.get_basename() or "", mime_type)
+            # GIO sniffs the first 4 KiB, too little to reach the signature of an ISO image or of
+            # a compressed tarball: what it calls text is checked for one.
+            if kind == "text" and file.get_path() is not None and archive_format(file.get_path()):
+                kind = "archive"
             if kind in (
                 "image", "raw", "font", "rendered_image", "model", "dwg", "text", "table",
                 "archive",
