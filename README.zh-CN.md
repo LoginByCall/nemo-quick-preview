@@ -2,7 +2,7 @@
 
 **语言：** [Русский](README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Español](README.es.md) | 简体中文 | [Deutsch](README.de.md)
 
-用于 Nemo 的自定义预览工具，可预览图片、视频、文档、电子书、音频和归档文件。它通过 Nemo 原生的 D-Bus 契约和 `nemo-python` 扩展工作；不会修改系统自带的 Nemo。
+用于 Nemo 的自定义预览工具，可预览图片、视频、文档、电子书、音频和归档文件。它通过 Nemo 原生的 D-Bus 契约和 `nemo-python` 扩展工作；不会修改系统自带的 Nemo。Nemo 是 Linux 桌面 Cinnamon 的文件管理器，因此本项目只能在 Linux 上运行，没有 macOS 版本。
 
 ## 操作
 

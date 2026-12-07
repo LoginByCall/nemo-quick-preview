@@ -2,7 +2,7 @@
 
 **Languages:** [Русский](README.md) | English | [Français](README.fr.md) | [Italiano](README.it.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [Deutsch](README.de.md)
 
-A user preview of images, videos, documents, e-books, audio and archives for Nemo. It works through Nemo's stock D-Bus contract and the `nemo-python` extension; the system Nemo is not modified.
+A user preview of images, videos, documents, e-books, audio and archives for Nemo. It works through Nemo's stock D-Bus contract and the `nemo-python` extension; the system Nemo is not modified. Nemo is the file manager of the Linux desktop Cinnamon, so the project runs on Linux only; there is no macOS build.
 
 ## Controls
 

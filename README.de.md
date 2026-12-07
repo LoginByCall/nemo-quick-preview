@@ -2,7 +2,7 @@
 
 **Sprachen:** [Русский](README.md) | [English](README.en.md) | [Français](README.fr.md) | [Italiano](README.it.md) | [Español](README.es.md) | [简体中文](README.zh-CN.md) | Deutsch
 
-Eine benutzerdefinierte Vorschau für Bilder, Videos, Dokumente, E-Books, Audio und Archive in Nemo. Sie arbeitet über die integrierte D-Bus-Schnittstelle von Nemo und die Erweiterung `nemo-python`; das systemweite Nemo wird nicht verändert.
+Eine benutzerdefinierte Vorschau für Bilder, Videos, Dokumente, E-Books, Audio und Archive in Nemo. Sie arbeitet über die integrierte D-Bus-Schnittstelle von Nemo und die Erweiterung `nemo-python`; das systemweite Nemo wird nicht verändert. Nemo ist der Dateimanager der Linux-Arbeitsumgebung Cinnamon, deshalb läuft das Projekt nur unter Linux; eine Version für macOS gibt es nicht.
 
 ## Bedienung
 

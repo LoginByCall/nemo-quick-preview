@@ -2,7 +2,7 @@
 
 **Lingue:** [Русский](README.md) | [English](README.en.md) | [Français](README.fr.md) | Italiano | [Español](README.es.md) | [简体中文](README.zh-CN.md) | [Deutsch](README.de.md)
 
-Anteprima personalizzata di immagini, video, documenti, e-book, audio e archivi per Nemo. Funziona tramite il contratto D-Bus ufficiale di Nemo e l'estensione `nemo-python`; il Nemo di sistema non viene modificato.
+Anteprima personalizzata di immagini, video, documenti, e-book, audio e archivi per Nemo. Funziona tramite il contratto D-Bus ufficiale di Nemo e l'estensione `nemo-python`; il Nemo di sistema non viene modificato. Nemo è il gestore di file del desktop Linux Cinnamon, quindi il progetto funziona solo su Linux; non esiste una versione per macOS.
 
 ## Controlli
 
