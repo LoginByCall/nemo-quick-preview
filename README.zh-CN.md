@@ -74,18 +74,18 @@
 - trimesh、NumPy 和 Matplotlib，用于 STL/OBJ 的离屏渲染。
 - LibreDWG 和 ezdxf，用于 DWG；如果系统没有 `dwg2dxf`，安装脚本会在用户目录中编译 LibreDWG，这需要 GCC、Make 和 curl。
 - Aspose.Note FOSS 和 ReportLab，用于在本地将 OneNote 转换为 PDF。
-- `p7zip-full`，用于 7z、ISO 和 CAB；ZIP 和 TAR 由 Python 自带的工具读取。RAR 需要 `p7zip-rar` 或 `unrar`。
+- `7zip`，用于 7z、ISO 和 CAB；ZIP 和 TAR 由 Python 自带的工具读取。RAR 需要 `7zip-rar` 或 `unrar`。
 
 对于 Ubuntu：
 
 ```bash
 sudo apt install \
   nemo nemo-python python3-gi python3-venv \
-  gir1.2-atk-1.0 gir1.2-gdk-pixbuf-2.0 \
+  gir1.2-atk-1.0 gir1.2-gdkpixbuf-2.0 \
   gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
   gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  libreoffice p7zip-full unrar imagemagick ghostscript \
+  libreoffice 7zip unrar imagemagick ghostscript \
   build-essential curl
 ```
 

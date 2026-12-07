@@ -74,18 +74,18 @@
 - trimesh, NumPy и Matplotlib для offscreen-рендера STL/OBJ.
 - LibreDWG и ezdxf для DWG; при отсутствии системного `dwg2dxf` установщик собирает LibreDWG в пользовательском каталоге, для чего нужны GCC, Make и curl.
 - Aspose.Note FOSS и ReportLab для локального преобразования OneNote в PDF.
-- `p7zip-full` для 7z, ISO и CAB; ZIP и TAR читаются средствами Python. Для RAR нужен `p7zip-rar` или `unrar`.
+- `7zip` для 7z, ISO и CAB; ZIP и TAR читаются средствами Python. Для RAR нужен `7zip-rar` или `unrar`.
 
 Для Ubuntu:
 
 ```bash
 sudo apt install \
   nemo nemo-python python3-gi python3-venv \
-  gir1.2-atk-1.0 gir1.2-gdk-pixbuf-2.0 \
+  gir1.2-atk-1.0 gir1.2-gdkpixbuf-2.0 \
   gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
   gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  libreoffice p7zip-full unrar imagemagick ghostscript \
+  libreoffice 7zip unrar imagemagick ghostscript \
   build-essential curl
 ```
 

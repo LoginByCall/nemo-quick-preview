@@ -74,18 +74,18 @@ Konvertierung und PDF-Rendering finden in einem temporären Verzeichnis statt, d
 - trimesh, NumPy und Matplotlib für das Offscreen-Rendering von STL/OBJ.
 - LibreDWG und ezdxf für DWG; fehlt das systemweite `dwg2dxf`, kompiliert der Installer LibreDWG in einem Benutzerverzeichnis, wofür GCC, Make und curl benötigt werden.
 - Aspose.Note FOSS und ReportLab für die lokale Konvertierung von OneNote in PDF.
-- `p7zip-full` für 7z, ISO und CAB; ZIP und TAR werden mit Python-Bordmitteln gelesen. Für RAR ist `p7zip-rar` oder `unrar` erforderlich.
+- `7zip` für 7z, ISO und CAB; ZIP und TAR werden mit Python-Bordmitteln gelesen. Für RAR ist `7zip-rar` oder `unrar` erforderlich.
 
 Für Ubuntu:
 
 ```bash
 sudo apt install \
   nemo nemo-python python3-gi python3-venv \
-  gir1.2-atk-1.0 gir1.2-gdk-pixbuf-2.0 \
+  gir1.2-atk-1.0 gir1.2-gdkpixbuf-2.0 \
   gir1.2-gst-plugins-base-1.0 gir1.2-gtk-3.0 gir1.2-gtksource-4 \
   gstreamer1.0-gtk3 gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-  libreoffice p7zip-full unrar imagemagick ghostscript \
+  libreoffice 7zip unrar imagemagick ghostscript \
   build-essential curl
 ```
 
